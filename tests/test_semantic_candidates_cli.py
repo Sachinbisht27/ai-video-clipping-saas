@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from clipforge import semantic_candidates_cli as cli
+from clipforge.services.groq_boundaries import GroqRateLimitError
 from clipforge.services.openai_boundaries import BoundaryResult, ModelUsage
 from clipforge.services.semantic_candidates import BoundaryProposal
 
@@ -449,6 +450,8 @@ def test_windowed_groq_failure_stops_without_openai_fallback(
         ["--provider", "groq", "--start-window", "1"],
         ["--provider", "groq", "--windowed", "--start-window", "-1"],
         ["--provider", "groq", "--windowed", "--max-windows", "0"],
+        ["--provider", "groq", "--rate-limit-retries", "1"],
+        ["--provider", "groq", "--windowed", "--rate-limit-retries", "-1"],
     ],
 )
 def test_invalid_window_config_does_not_call_provider(
@@ -570,7 +573,7 @@ def test_nonwindowed_groq_preserves_valid_suggestions_and_reports_rejections(
             return BoundaryResult((BoundaryProposal(0, 1),), ModelUsage(10, 10), 2)
 
     monkeypatch.setattr(cli, "GroqBoundaryProposer", FakeGroq)
-    assert cli.main() == 2
+    assert cli.main() == 0
     data = json.loads(output.read_text())
     assert data["rejected_proposals"] == 2
     assert len(data["candidates"]) == 1
@@ -580,4 +583,189 @@ def test_nonwindowed_groq_preserves_valid_suggestions_and_reports_rejections(
     captured = capsys.readouterr()
     assert "fixture-groq-secret" not in captured.out + captured.err
     assert "Hello." not in captured.out + captured.err
-    assert "proposals were rejected" in captured.err
+    assert "Invalid proposals discarded: 2" in captured.err
+
+
+def _long_inputs(inputs: tuple[Path, Path, Path]) -> Path:
+    """Replace the fixture media with a recording that spans several windows."""
+    transcript, audio, output = inputs
+    (transcript.parent / ".env").write_text("GROQ_API_KEY=fixture-groq\n")
+    with wave.open(str(audio), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(100)
+        wav.writeframes(b"\x00\x00" * 50_000)
+    transcript.write_text(
+        json.dumps(
+            {
+                "words": [
+                    {"text": f"word-{i}", "start_ms": t, "end_ms": t + 1000}
+                    for i, t in enumerate((0, 100_000, 200_000, 300_000, 400_000, 490_000))
+                ]
+            }
+        )
+    )
+    return output
+
+
+def _windowed_args(
+    inputs: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, *extra: str
+) -> None:
+    transcript, audio, output = inputs
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "semantic",
+            str(transcript),
+            str(audio),
+            str(output),
+            "--provider",
+            "groq",
+            "--windowed",
+            *extra,
+        ],
+    )
+
+
+def test_windowed_cli_resumed_to_the_last_window_exits_cleanly(
+    inputs: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    output = _long_inputs(inputs)
+    _windowed_args(inputs, monkeypatch, "--start-window", "1")
+    seen: list[int] = []
+
+    class FakeGroq:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def propose(
+            self,
+            words: Any,
+            *,
+            first_word_index: int = 0,
+            duration_mode: str = "both",
+            input_format: str = "segments",
+        ) -> BoundaryResult:
+            seen.append(first_word_index)
+            return BoundaryResult((), None)
+
+    monkeypatch.setattr(cli, "GroqBoundaryProposer", FakeGroq)
+    assert cli.main() == 0
+    result = json.loads(output.read_text())
+    assert 0 not in seen and len(seen) == result["windowing"]["total_windows"] - 1
+    assert result["windowing"]["next_window_index"] is None
+    assert result["windowing"]["processing_complete"] is True
+    assert capsys.readouterr().err == ""
+
+
+def test_windowed_cli_waits_and_retries_a_rate_limited_window(
+    inputs: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, _, output = inputs
+    (output.parent / ".env").write_text("GROQ_API_KEY=fixture-groq\n")
+    _windowed_args(inputs, monkeypatch)
+    sleeps: list[float] = []
+    monkeypatch.setattr(cli.time, "sleep", sleeps.append)
+    calls = 0
+
+    class FakeGroq:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def propose(
+            self,
+            words: Any,
+            *,
+            first_word_index: int = 0,
+            duration_mode: str = "both",
+            input_format: str = "segments",
+        ) -> BoundaryResult:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise GroqRateLimitError(3.0)
+            return BoundaryResult((BoundaryProposal(0, 1),), None)
+
+    monkeypatch.setattr(cli, "GroqBoundaryProposer", FakeGroq)
+    assert cli.main() == 0
+    result = json.loads(output.read_text())
+    assert sleeps == [3.0]
+    assert calls == 2
+    assert result["windowing"]["windows"][0]["status"] == "processed"
+    assert result["windowing"]["windows"][0]["rate_limit_waits"] == 1
+    assert len(result["candidates"]) == 1
+    assert "retrying in 3s" in capsys.readouterr().err
+
+
+def test_windowed_cli_with_no_retries_stops_at_once_and_reports_the_wait(
+    inputs: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, _, output = inputs
+    (output.parent / ".env").write_text("GROQ_API_KEY=fixture-groq\n")
+    _windowed_args(inputs, monkeypatch, "--rate-limit-retries", "0")
+
+    def no_sleep(_: float) -> None:
+        pytest.fail("No wait is expected when retries are disabled")
+
+    monkeypatch.setattr(cli.time, "sleep", no_sleep)
+    calls = 0
+
+    class FakeGroq:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def propose(
+            self,
+            words: Any,
+            *,
+            first_word_index: int = 0,
+            duration_mode: str = "both",
+            input_format: str = "segments",
+        ) -> BoundaryResult:
+            nonlocal calls
+            calls += 1
+            raise GroqRateLimitError(42.0)
+
+    monkeypatch.setattr(cli, "GroqBoundaryProposer", FakeGroq)
+    assert cli.main() == 2
+    result = json.loads(output.read_text())
+    assert calls == 1
+    report = result["windowing"]["windows"][0]
+    assert (report["status"], report["error"]) == ("failed", "provider rate limit reached")
+    assert report["retry_after_seconds"] == 42.0
+    assert result["windowing"]["next_window_index"] == 0
+    error = capsys.readouterr().err
+    assert "provider asked to wait 42s" in error
+    assert "--start-window 0" in error
+
+
+def test_windowed_cli_explains_windows_left_by_a_window_limit(
+    inputs: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    output = _long_inputs(inputs)
+    _windowed_args(inputs, monkeypatch, "--max-windows", "1")
+
+    class FakeGroq:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def propose(self, words: Any, **_: object) -> BoundaryResult:
+            return BoundaryResult((), None)
+
+    monkeypatch.setattr(cli, "GroqBoundaryProposer", FakeGroq)
+    assert cli.main() == 2
+    total = json.loads(output.read_text())["windowing"]["total_windows"]
+    error = capsys.readouterr().err
+    assert "were not requested in this run" in error
+    assert f"Windows remaining: {total - 1} of {total}" in error
+    assert "--start-window 1" in error
+    assert "failed" not in error
