@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -21,6 +22,12 @@ from clipforge.services.transcript_windows import TranscriptWindowError
 from clipforge.services.transcription import InvalidAudioError, TranscriptWord, _wav_duration
 
 _MODELS = {"openai": "gpt-6.2-sol", "groq": "openai/gpt-oss-120b"}
+_DEFAULT_RATE_LIMIT_RETRIES = 5
+
+
+def _wait(seconds: float) -> None:
+    print(f"Provider rate limit reached; retrying in {seconds:.0f}s", file=sys.stderr, flush=True)
+    time.sleep(seconds)
 
 
 class Settings(BaseSettings):
@@ -56,12 +63,28 @@ def main() -> int:
     )
     parser.add_argument("--start-window", type=int, default=0, help="First window index to process")
     parser.add_argument("--max-windows", type=int, help="Maximum windows to process in this run")
+    parser.add_argument(
+        "--rate-limit-retries",
+        type=int,
+        help=(
+            "Times to wait and retry a rate-limited window "
+            f"(windowed only; default: {_DEFAULT_RATE_LIMIT_RETRIES}; 0 stops at once)"
+        ),
+    )
     args = parser.parse_args()
     if (
         (args.provider != "groq" and (args.windowed or args.length is not None))
-        or (not args.windowed and (args.start_window != 0 or args.max_windows is not None))
+        or (
+            not args.windowed
+            and (
+                args.start_window != 0
+                or args.max_windows is not None
+                or args.rate_limit_retries is not None
+            )
+        )
         or args.start_window < 0
         or (args.max_windows is not None and args.max_windows <= 0)
+        or (args.rate_limit_retries is not None and args.rate_limit_retries < 0)
     ):
         print("Error: invalid provider or window options", file=sys.stderr)
         return 1
@@ -115,6 +138,12 @@ def main() -> int:
                     duration_mode=args.length or "both",
                     start_window=args.start_window,
                     max_windows=args.max_windows,
+                    rate_limit_retries=(
+                        _DEFAULT_RATE_LIMIT_RETRIES
+                        if args.rate_limit_retries is None
+                        else args.rate_limit_retries
+                    ),
+                    sleep=_wait,
                 )
                 candidates = windowed_result.candidates
                 rejected_proposals = sum(w.rejected for w in windowed_result.windows)
@@ -210,11 +239,23 @@ def main() -> int:
         print("Error: could not create the candidate file", file=sys.stderr)
         return 1
     print(f"Found {len(candidates)} unranked candidates in {args.output}; review them before use")
-    if rejected_proposals or (
-        windowed_result is not None and not windowed_result.processing_complete
-    ):
+    if rejected_proposals:
         print(
-            "Some windows were not processed or proposals were rejected; inspect output",
+            f"Invalid proposals discarded: {rejected_proposals}; valid ones were kept",
+            file=sys.stderr,
+        )
+    if windowed_result is not None and windowed_result.next_window_index is not None:
+        next_index = windowed_result.next_window_index
+        last = windowed_result.windows[-1] if windowed_result.windows else None
+        if last is not None and last.status == "failed":
+            detail = f"Window {next_index} failed: {last.error}"
+            if last.retry_after_seconds is not None:
+                detail += f" (provider asked to wait {last.retry_after_seconds:.0f}s)"
+        else:
+            detail = f"Windows from {next_index} were not requested in this run"
+        print(
+            f"{detail}. Windows remaining: {windowed_result.total_windows - next_index} of "
+            f"{windowed_result.total_windows}; continue with --start-window {next_index}",
             file=sys.stderr,
         )
         return 2
