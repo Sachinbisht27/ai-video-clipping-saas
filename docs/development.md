@@ -209,7 +209,7 @@ See the [testing and API documentation roadmap](testing-roadmap.md) for planned 
 
 ## Browser tests
 
-Install Node.js 24, then from the project folder run:
+Install Node.js 26, the version in `.nvmrc` (with nvm, run `nvm use`), then from the project folder run:
 
 ```sh
 npm ci
