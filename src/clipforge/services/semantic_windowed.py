@@ -9,6 +9,7 @@ from typing import Literal, Protocol
 
 from clipforge.services.groq_boundaries import GroqBoundaryError, GroqRateLimitError
 from clipforge.services.openai_boundaries import BoundaryResult, ModelUsage
+from clipforge.services.rate_limits import rate_limit_delay
 from clipforge.services.semantic_candidates import (
     SemanticCandidate,
     SemanticCandidateError,
@@ -78,19 +79,6 @@ _FAILURE_REASONS = {
         "provider could not return structured boundaries"
     ),
 }
-# Used when the provider gives no hint. A hint longer than the cap usually
-# means a daily quota, so the run stops and reports it instead of waiting.
-_BACKOFF_SECONDS = (5.0, 10.0, 20.0, 40.0, 60.0)
-_MAX_RATE_LIMIT_WAIT_SECONDS = 120.0
-
-
-def _rate_limit_delay(hint: float | None, waits: int) -> float | None:
-    """Return the pause before the next attempt, or None when it is too long."""
-    if hint is None:
-        return _BACKOFF_SECONDS[min(waits, len(_BACKOFF_SECONDS) - 1)]
-    if hint > _MAX_RATE_LIMIT_WAIT_SECONDS:
-        return None
-    return max(hint, 1.0)
 
 
 def analyze_windows(
@@ -152,7 +140,7 @@ def analyze_windows(
                 )
             except GroqRateLimitError as exc:
                 hint = exc.retry_after_seconds
-                delay = _rate_limit_delay(hint, waits)
+                delay = rate_limit_delay(hint, waits)
                 if waits >= rate_limit_retries or delay is None:
                     reports.append(
                         WindowReport(

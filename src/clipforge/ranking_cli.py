@@ -13,8 +13,12 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from pydantic_settings import SettingsError
 
 from clipforge.candidates_cli import _TranscriptData, _WordData
-from clipforge.semantic_candidates_cli import Settings
-from clipforge.services.groq_ranking import GroqRanker, GroqRankingError
+from clipforge.semantic_candidates_cli import _DEFAULT_RATE_LIMIT_RETRIES, Settings, _wait
+from clipforge.services.groq_ranking import (
+    GroqRanker,
+    GroqRankingError,
+    GroqRankingRateLimitError,
+)
 from clipforge.services.ranking import (
     RankingAssessment,
     RankingError,
@@ -22,6 +26,7 @@ from clipforge.services.ranking import (
     validate_rankings,
 )
 from clipforge.services.ranking_variants import group_boundary_variants
+from clipforge.services.rate_limits import rate_limit_delay
 from clipforge.services.semantic_candidates import BoundaryProposal
 from clipforge.services.transcription import InvalidAudioError, TranscriptWord, _wav_duration
 
@@ -34,6 +39,13 @@ _ASSESSMENT_ERROR_DETAILS = frozenset(
         "Model evidence is outside the candidate",
     }
 )
+_RATE_LIMIT_REASON = "provider rate limit reached"
+_PROVIDER_FAILURES = {
+    "Model provider rejected the request (HTTP 429)": _RATE_LIMIT_REASON,
+    "Model provider rejected the request (HTTP 413)": "provider rejected request size",
+    "Candidates are too large for one ranking request": "candidates exceed the request size limit",
+    "Model could not return structured rankings": "provider could not return structured rankings",
+}
 
 
 class _CandidateData(BaseModel):
@@ -65,9 +77,23 @@ def main() -> int:
     parser.add_argument("output", type=Path, help="Path for a new private ranking JSON file")
     parser.add_argument("--batch-size", type=int, default=4, help="Candidates per request (1–8)")
     parser.add_argument("--start-batch", type=int, default=0, help="First batch index")
-    parser.add_argument("--max-batches", type=int, default=1, help="Maximum requests in this run")
+    parser.add_argument("--max-batches", type=int, default=1, help="Maximum batches in this run")
+    parser.add_argument(
+        "--rate-limit-retries",
+        type=int,
+        default=_DEFAULT_RATE_LIMIT_RETRIES,
+        help=(
+            "Times to wait and retry a rate-limited batch "
+            f"(default: {_DEFAULT_RATE_LIMIT_RETRIES}; 0 stops at once)"
+        ),
+    )
     args = parser.parse_args()
-    if not 1 <= args.batch_size <= 8 or args.start_batch < 0 or args.max_batches <= 0:
+    if (
+        not 1 <= args.batch_size <= 8
+        or args.start_batch < 0
+        or args.max_batches <= 0
+        or args.rate_limit_retries < 0
+    ):
         print("Error: invalid batch settings", file=sys.stderr)
         return 1
     if args.output.exists() or args.output.is_symlink() or not args.output.parent.is_dir():
@@ -112,6 +138,7 @@ def main() -> int:
 
     assessments: list[RankingAssessment] = []
     reports: list[dict[str, object]] = []
+    failed_batch: tuple[int, str, float | None] | None = None
     if candidates:
         try:
             key = Settings().groq_api_key.get_secret_value()
@@ -126,44 +153,47 @@ def main() -> int:
         for index in range(args.start_batch, stop):
             batch = candidates[index * args.batch_size : (index + 1) * args.batch_size]
             candidate_ids = [candidate.candidate_id for candidate in batch]
-            try:
-                response = ranker.rank(words, batch)
-                check = validate_rankings(words, duration_ms, batch, response.assessments)
-            except GroqRankingError as exc:
-                if str(exc) == "Model provider rejected the request (HTTP 429)":
-                    reason = "provider rate limit reached"
-                elif str(exc) == "Model provider rejected the request (HTTP 413)":
-                    reason = "provider rejected request size"
-                elif str(exc) == "Candidates are too large for one ranking request":
-                    reason = "candidates exceed the request size limit"
-                elif str(exc) == "Model could not return structured rankings":
-                    reason = "provider could not return structured rankings"
-                else:
-                    reason = "provider request or response failed"
-                reports.append(
-                    {
-                        "index": index,
-                        "candidate_ids": candidate_ids,
-                        "status": "failed",
-                        "error": reason,
-                    }
-                )
+            # A rate-limited batch is tried again after a pause; nothing else is.
+            waits = 0
+            while True:
+                reason: str | None = None
+                detail: str | None = None
+                hint: float | None = None
+                try:
+                    response = ranker.rank(words, batch)
+                    check = validate_rankings(words, duration_ms, batch, response.assessments)
+                except GroqRankingRateLimitError as exc:
+                    hint = exc.retry_after_seconds
+                    delay = rate_limit_delay(hint, waits)
+                    if waits < args.rate_limit_retries and delay is not None:
+                        _wait(delay)
+                        waits += 1
+                        continue
+                    reason = _RATE_LIMIT_REASON
+                except GroqRankingError as exc:
+                    reason = _PROVIDER_FAILURES.get(str(exc), "provider request or response failed")
+                except RankingError as exc:
+                    reason = "invalid assessment"
+                    detail = (
+                        str(exc)
+                        if str(exc) in _ASSESSMENT_ERROR_DETAILS
+                        else "Assessment validation failed"
+                    )
                 break
-            except RankingError as exc:
-                detail = str(exc)
-                reports.append(
-                    {
-                        "index": index,
-                        "candidate_ids": candidate_ids,
-                        "status": "failed",
-                        "error": "invalid assessment",
-                        "detail": (
-                            detail
-                            if detail in _ASSESSMENT_ERROR_DETAILS
-                            else "Assessment validation failed"
-                        ),
-                    }
-                )
+            if reason is not None:
+                report: dict[str, object] = {
+                    "index": index,
+                    "candidate_ids": candidate_ids,
+                    "status": "failed",
+                    "error": reason,
+                }
+                if detail is not None:
+                    report["detail"] = detail
+                if reason == _RATE_LIMIT_REASON:
+                    report["retry_after_seconds"] = hint
+                report["rate_limit_waits"] = waits
+                reports.append(report)
+                failed_batch = (index, reason, hint)
                 break
             assessments.extend(response.assessments)
             reports.append(
@@ -175,6 +205,7 @@ def main() -> int:
                     "long_order": [item.candidate.candidate_id for item in check.long],
                     "missing_ids": [candidate.candidate_id for candidate in check.missing],
                     "usage": None if response.usage is None else asdict(response.usage),
+                    "rate_limit_waits": waits,
                 }
             )
     ranking = validate_rankings(words, duration_ms, candidates, assessments)
@@ -223,6 +254,14 @@ def main() -> int:
         print("Error: could not create the ranking file", file=sys.stderr)
         return 1
     print(f"Ranked {len(assessments)} of {len(candidates)} candidates in {args.output}")
+    if failed_batch is not None:
+        failed_index, failed_reason, wait_hint = failed_batch
+        message = f"Batch {failed_index} failed: {failed_reason}"
+        if wait_hint is not None:
+            message += f" (provider asked to wait {wait_hint:.0f}s)"
+        if failed_reason == _RATE_LIMIT_REASON:
+            message += f"; continue with --start-batch {failed_index} and a new output file"
+        print(message, file=sys.stderr)
     if not ranking.responses_complete:
         print("Some candidates have not been assessed; inspect output", file=sys.stderr)
         return 2
