@@ -1,4 +1,5 @@
-# Dependabot version updates. Options:
+# Dependabot version updates. Each ecosystem's updates arrive together in one
+# pull request a week. Options:
 # https://docs.github.com/code-security/dependabot/working-with-dependabot/dependabot-options-reference
 
 version: 2
@@ -7,15 +8,27 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      python:
+        patterns: ["*"]
   - package-ecosystem: "npm" # package.json and package-lock.json
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      npm:
+        patterns: ["*"]
   - package-ecosystem: "github-actions" # .github/workflows
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      actions:
+        patterns: ["*"]
   - package-ecosystem: "docker" # Dockerfile base images
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      docker:
+        patterns: ["*"]
