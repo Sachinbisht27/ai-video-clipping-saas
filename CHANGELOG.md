@@ -10,11 +10,18 @@ This project is experimental and is not yet a complete video-clipping service.
 - An experimental local workflow to extract audio, transcribe with Deepgram, request clip suggestions from Groq, resume windowed analysis and export a manually selected range.
 - Local tools for transcript-based candidates, speaker-label corrections, ranking experiments and reviewing clip endings.
 - Playwright browser tests, a Bruno health request and development guides.
+- A merge command that combines candidate files from separate runs and removes repeated ranges.
+
+### Changed
+
+- Windowed suggestions wait and retry when the provider rate-limits a request.
+- A resumed run that reaches the last window exits with status 0. Invalid proposals are still counted but no longer mark a window for another attempt or change the exit status.
+- A starting window beyond the last window is an error.
 
 ### Known limitations
 
 - The homepage example uses sample content. Sign-in and a connected creator dashboard are not implemented.
 - Suggestions are unranked and may be empty or incomplete. Creators must review context, speaker labels and boundaries before exporting.
-- Long recordings may need multiple runs. Provider rate limits can interrupt processing; separate result files are not automatically combined or deduplicated.
+- Long recordings may need more than one run when a provider quota runs out. Merging removes only identical ranges; similar suggestions remain separate.
 - One long video was processed across multiple runs; its suggestions have not all been reviewed. Laughter, overlapping speech and natural endings need further listening validation.
 - Video export supports only certain audio and video timelines; check the exported clip and sound.

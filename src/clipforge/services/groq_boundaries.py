@@ -7,6 +7,7 @@ all source words and the WAV duration before use.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Sequence
 from typing import Literal
 
@@ -129,6 +130,31 @@ def _segment_rows(
 
 class GroqBoundaryError(ValueError):
     """A safe-to-display configuration, request, or provider-response error."""
+
+
+class GroqRateLimitError(GroqBoundaryError):
+    """The provider returned HTTP 429; no request was retried here.
+
+    ``retry_after_seconds`` is the provider's own hint when it sent a usable
+    one. The message matches other rejected requests so callers that only
+    read the text keep working.
+    """
+
+    def __init__(self, retry_after_seconds: float | None = None) -> None:
+        super().__init__("Model provider rejected the request (HTTP 429)")
+        self.retry_after_seconds = retry_after_seconds
+
+
+def _retry_after_seconds(response: httpx.Response) -> float | None:
+    """Read a numeric Retry-After header; ignore dates and malformed values."""
+    value = response.headers.get("retry-after")
+    if value is None:
+        return None
+    try:
+        seconds = float(value.strip())
+    except ValueError:
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def _segment_proposals(
@@ -337,6 +363,8 @@ class GroqBoundaryProposer:
         except httpx.HTTPError:
             raise GroqBoundaryError("Could not reach the model provider") from None
         if not response.is_success:
+            if response.status_code == 429:
+                raise GroqRateLimitError(_retry_after_seconds(response))
             if response.status_code == 400:
                 try:
                     error_data: object = response.json()

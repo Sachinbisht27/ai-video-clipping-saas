@@ -6,7 +6,11 @@ import traceback
 import httpx
 import pytest
 
-from clipforge.services.groq_boundaries import GroqBoundaryError, GroqBoundaryProposer
+from clipforge.services.groq_boundaries import (
+    GroqBoundaryError,
+    GroqBoundaryProposer,
+    GroqRateLimitError,
+)
 from clipforge.services.semantic_candidates import BoundaryProposal
 from clipforge.services.transcription import TranscriptWord
 
@@ -119,6 +123,41 @@ def test_provider_errors_do_not_leak_or_retry(status: int) -> None:
         with pytest.raises(GroqBoundaryError) as exc:
             GroqBoundaryProposer(KEY, client=client).propose(WORDS)
     assert calls == 1
+    trace = "".join(traceback.format_exception(exc.value))
+    assert KEY not in trace
+    assert PRIVATE_TEXT not in trace
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"retry-after": "12"}, 12.0),
+        ({"retry-after": " 2.5 "}, 2.5),
+        ({"retry-after": "0"}, 0.0),
+        ({}, None),
+        ({"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}, None),
+        ({"retry-after": "-1"}, None),
+        ({"retry-after": "nan"}, None),
+        ({"retry-after": "inf"}, None),
+        ({"retry-after": ""}, None),
+    ],
+)
+def test_rate_limit_error_carries_a_usable_provider_hint_without_retrying(
+    headers: dict[str, str], expected: float | None
+) -> None:
+    calls = 0
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(429, headers=headers, text=KEY + PRIVATE_TEXT)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(GroqRateLimitError) as exc:
+            GroqBoundaryProposer(KEY, client=client).propose(WORDS, input_format="segments")
+    assert calls == 1
+    assert exc.value.retry_after_seconds == expected
+    assert str(exc.value) == "Model provider rejected the request (HTTP 429)"
     trace = "".join(traceback.format_exception(exc.value))
     assert KEY not in trace
     assert PRIVATE_TEXT not in trace

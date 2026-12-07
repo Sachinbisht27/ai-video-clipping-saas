@@ -33,13 +33,25 @@ mkdir -p outputs
 uv run python -m clipforge.workflow_cli prepare /path/to/video.mp4 outputs/my-job --language multi --diarizer v2
 ```
 
-`outputs/my-job` must not already exist. The command creates a private directory with the extracted WAV, transcript and `candidates.json`. It processes one Groq window by default; use `--max-windows N` to explicitly process more. Exit code 2 means proposals were rejected or some windows remain unprocessed: inspect `windowing` and `next_window_index` in the JSON. Resume with a new output filename and the reported window index:
+`outputs/my-job` must not already exist. The command creates a private directory with the extracted WAV, transcript and `candidates.json`. It processes one Groq window by default; use `--max-windows N` for more, or `--all-windows` for the whole recording.
+
+A rate-limited window is retried up to five times after a wait; set `--rate-limit-retries N` to change this. If the provider asks for a wait of more than two minutes, which usually means a daily quota, the run stops instead.
+
+Exit code 2 means some windows remain. The message and `next_window_index` in the JSON give the window to continue from. Resume with a new output filename:
 
 ```sh
-uv run python -m clipforge.workflow_cli resume outputs/my-job outputs/my-job/more.json --start-window 1 --max-windows 1
+uv run python -m clipforge.workflow_cli resume outputs/my-job outputs/my-job/more.json --start-window 1 --all-windows
 ```
 
-Use the actual `next_window_index`; results from separate runs are not automatically combined or deduplicated. Other failures also leave completed files in place; use a new job directory for a fresh run.
+A run that reaches the last window exits with 0. Invalid proposals are discarded and counted in `rejected_proposals`; they do not stop a run. To combine the files from separate runs into one new file:
+
+```sh
+uv run python -m clipforge.workflow_cli merge outputs/my-job outputs/my-job/merged.json
+```
+
+This merges every JSON file in the job directory except the transcript. To merge only some, list them after the output; a file that is not a windowed candidate file stops the merge. The command runs locally, checks each candidate against the transcript, removes repeated word ranges and keeps similar ones. It exits with 2 while windows remain unprocessed.
+
+Other failures also leave completed files in place; use a new job directory for a fresh run.
 
 Suggestions may be empty, incomplete, or have incorrect speaker labels. Listen to the opening and ending—including any reactions or laughter—before choosing a range. The workflow does not automatically select or trim clips.
 
@@ -105,7 +117,7 @@ For longer transcripts, Groq can process overlapping sections. Limit the first r
 uv run python -m clipforge.semantic_candidates_cli outputs/transcript.json outputs/audio.wav outputs/first-section.json --provider groq --windowed --max-windows 1
 ```
 
-The output reports each attempted section, rejected proposals, token usage where available, and the next section to process. A partial run exits with status 2. Resume with `--start-window` and a new output filename. Exact duplicate word ranges are removed within each run; alternate boundaries and candidates from separate runs are preserved. Word limits or provider quotas can shorten sections or leave them unprocessed; overlap does not guarantee that every long thought fits in a section. Groq's windowed mode proposes boundaries at transcript segment edges, which may need refinement.
+The output reports each attempted section, rejected proposals, token usage where available, and the next section to process. A run that leaves sections unprocessed exits with status 2. Resume with `--start-window` and a new output filename. A rate-limited section is retried after a wait (`--rate-limit-retries`, default 5). Exact duplicate word ranges are removed within each run and alternate boundaries are preserved; [merge](#try-the-local-clipping-workflow) combines separate runs. Word limits or provider quotas can shorten sections or leave them unprocessed; overlap does not guarantee that every long thought fits in a section. Groq's windowed mode proposes boundaries at transcript segment edges, which may need refinement.
 
 The per-request transcript data limit is 128,000 bytes for OpenAI and 32,000 bytes for Groq; a request below these limits may still exceed provider quotas.
 
