@@ -201,7 +201,7 @@ uv run ruff format --check .
 uv run mypy src
 ```
 
-GitHub Actions runs these checks for pushes and pull requests. FFmpeg and FFprobe must be available for the media integration tests.
+GitHub Actions runs these checks, the browser tests and a Docker image build on every pull request and on `main`. It installs the uv version named in the `Dockerfile`, so change the version there. FFmpeg and FFprobe must be available for the media integration tests.
 
 ## Testing roadmap
 
