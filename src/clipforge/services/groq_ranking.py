@@ -13,7 +13,13 @@ from typing import Literal, cast
 
 import httpx
 
-from clipforge.services.groq_boundaries import GroqBoundaryError, _segment_rows, _text, _usage
+from clipforge.services.groq_boundaries import (
+    GroqBoundaryError,
+    _retry_after_seconds,
+    _segment_rows,
+    _text,
+    _usage,
+)
 from clipforge.services.openai_boundaries import ModelUsage, _json_object
 from clipforge.services.ranking import RankingAssessment, RankingCandidate
 from clipforge.services.semantic_candidates import SemanticCandidate
@@ -80,6 +86,19 @@ _SCHEMA: dict[str, object] = {
 
 class GroqRankingError(ValueError):
     """A safe-to-display configuration, request or response error."""
+
+
+class GroqRankingRateLimitError(GroqRankingError):
+    """The provider returned HTTP 429; no request was retried here.
+
+    ``retry_after_seconds`` is the provider's own hint when it sent a usable
+    one. The message matches other rejected requests so callers that only
+    read the text keep working.
+    """
+
+    def __init__(self, retry_after_seconds: float | None = None) -> None:
+        super().__init__("Model provider rejected the request (HTTP 429)")
+        self.retry_after_seconds = retry_after_seconds
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +293,8 @@ class GroqRanker:
         except httpx.HTTPError:
             raise GroqRankingError("Could not reach the model provider") from None
         if not response.is_success:
+            if response.status_code == 429:
+                raise GroqRankingRateLimitError(_retry_after_seconds(response))
             if response.status_code == 400:
                 try:
                     error_data: object = response.json()

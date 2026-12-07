@@ -8,7 +8,11 @@ from typing import Any
 import httpx
 import pytest
 
-from clipforge.services.groq_ranking import GroqRanker, GroqRankingError
+from clipforge.services.groq_ranking import (
+    GroqRanker,
+    GroqRankingError,
+    GroqRankingRateLimitError,
+)
 from clipforge.services.ranking import (
     RankingAssessment,
     RankingCandidate,
@@ -177,6 +181,49 @@ def test_provider_http_errors_do_not_expose_secrets_or_private_data(status: int)
     assert KEY not in result
     assert PRIVATE not in result
     assert f"HTTP {status}" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"retry-after": "12"}, 12.0),
+        ({"retry-after": " 2.5 "}, 2.5),
+        ({}, None),
+        ({"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}, None),
+        ({"retry-after": "-1"}, None),
+    ],
+)
+def test_rate_limit_error_carries_a_usable_provider_hint_without_retrying(
+    headers: dict[str, str], expected: float | None
+) -> None:
+    calls = 0
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(429, headers=headers, text=f"{KEY} {PRIVATE}")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(GroqRankingRateLimitError) as exc:
+            GroqRanker(KEY, client=client).rank(words(), candidates(words()))
+    assert calls == 1
+    assert exc.value.retry_after_seconds == expected
+    assert str(exc.value) == "Model provider rejected the request (HTTP 429)"
+    trace = "".join(traceback.format_exception(exc.value))
+    assert KEY not in trace
+    assert PRIVATE not in trace
+
+
+@pytest.mark.parametrize("status", [400, 413, 500, 503])
+def test_other_rejections_are_not_rate_limit_errors(status: int) -> None:
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(status, headers={"retry-after": "5"})
+        )
+    ) as client:
+        with pytest.raises(GroqRankingError) as exc:
+            GroqRanker(KEY, client=client).rank(words(), candidates(words()))
+    assert not isinstance(exc.value, GroqRankingRateLimitError)
 
 
 def test_structured_output_failure_has_specific_safe_error() -> None:

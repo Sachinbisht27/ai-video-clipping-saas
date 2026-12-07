@@ -2,15 +2,22 @@
 
 import json
 import sys
+import time
 import wave
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from clipforge import ranking_cli as cli
-from clipforge.services.groq_ranking import GroqRankingError, GroqRankingResult
+from clipforge.services.groq_ranking import (
+    GroqRanker,
+    GroqRankingError,
+    GroqRankingRateLimitError,
+    GroqRankingResult,
+)
 from clipforge.services.openai_boundaries import ModelUsage
 from clipforge.services.ranking import RankingAssessment, RankingError, build_ranking_candidates
 from clipforge.services.semantic_candidates import BoundaryProposal
@@ -251,6 +258,7 @@ def test_stale_or_invalid_input_never_reaches_provider(
         ["--start-batch", "-1"],
         ["--max-batches", "0"],
         ["--start-batch", "99"],
+        ["--rate-limit-retries", "-1"],
     ],
 )
 def test_invalid_batch_settings_fail_before_provider(
@@ -283,8 +291,217 @@ def test_invalid_audio_does_not_call_provider(
     assert not output.exists()
 
 
-def test_rate_limit_is_recorded_as_partial_and_never_retried(
-    inputs: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record the pauses a run asks for instead of waiting."""
+    recorded: list[float] = []
+    monkeypatch.setattr(time, "sleep", recorded.append)
+    return recorded
+
+
+def rate_limited_ranker(
+    monkeypatch: pytest.MonkeyPatch, limited_calls: dict[int, float | None]
+) -> list[list[str]]:
+    """Rate-limit the numbered calls (from 0) with the given hint; rank the rest."""
+    calls: list[list[str]] = []
+
+    class LimitedRanker:
+        def __init__(self, api_key: str) -> None:
+            assert api_key == "fixture-secret"
+
+        def rank(self, words: Any, candidates: Any) -> GroqRankingResult:
+            number = len(calls)
+            calls.append([candidate.candidate_id for candidate in candidates])
+            if number in limited_calls:
+                raise GroqRankingRateLimitError(limited_calls[number])
+            return GroqRankingResult(
+                tuple(score(candidate) for candidate in candidates), ModelUsage(100, 30, 12)
+            )
+
+    monkeypatch.setattr(cli, "GroqRanker", LimitedRanker)
+    return calls
+
+
+def one_candidate_per_batch(
+    inputs: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch, *extra: str
+) -> None:
+    transcript, audio, candidates, output = inputs
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "rank",
+            str(transcript),
+            str(audio),
+            str(candidates),
+            str(output),
+            "--batch-size",
+            "1",
+            "--max-batches",
+            "2",
+            *extra,
+        ],
+    )
+
+
+def test_rate_limited_batch_is_retried_after_the_provider_hint(
+    inputs: tuple[Path, Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sleeps: list[float],
+) -> None:
+    _, _, _, output = inputs
+    calls = rate_limited_ranker(monkeypatch, {0: 3.0})
+    assert cli.main() == 0
+    assert calls == [["w0_1", "w2_3"], ["w0_1", "w2_3"]]
+    assert sleeps == [3.0]
+    result = json.loads(output.read_text())
+    assert result["batches"][0]["status"] == "processed"
+    assert result["batches"][0]["rate_limit_waits"] == 1
+    assert result["ranking"]["responses_complete"] is True
+    captured = capsys.readouterr()
+    assert "retrying in 3s" in captured.err
+    assert "failed" not in captured.err
+
+
+def test_rate_limit_without_hint_backs_off_then_stops_at_the_default_budget(
+    inputs: tuple[Path, Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sleeps: list[float],
+) -> None:
+    _, _, _, output = inputs
+    calls = rate_limited_ranker(monkeypatch, dict.fromkeys(range(20)))
+    assert cli.main() == 2
+    assert len(calls) == 6
+    assert sleeps == [5.0, 10.0, 20.0, 40.0, 60.0]
+    result = json.loads(output.read_text())
+    assert result["score_scope"] is None
+    assert result["batches"] == [
+        {
+            "index": 0,
+            "candidate_ids": ["w0_1", "w2_3"],
+            "status": "failed",
+            "error": "provider rate limit reached",
+            "retry_after_seconds": None,
+            "rate_limit_waits": 5,
+        }
+    ]
+    assert len(result["ranking"]["missing"]) == 2
+    assert output.stat().st_mode & 0o777 == 0o600
+    assert (
+        "Batch 0 failed: provider rate limit reached; "
+        "continue with --start-batch 0 and a new output file"
+    ) in capsys.readouterr().err
+
+
+def test_wait_longer_than_the_cap_stops_without_sleeping_and_reports_the_hint(
+    inputs: tuple[Path, Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sleeps: list[float],
+) -> None:
+    _, _, _, output = inputs
+    calls = rate_limited_ranker(monkeypatch, {0: 900.0})
+    assert cli.main() == 2
+    assert len(calls) == 1
+    assert sleeps == []
+    report = json.loads(output.read_text())["batches"][0]
+    assert report["error"] == "provider rate limit reached"
+    assert report["retry_after_seconds"] == 900.0
+    assert report["rate_limit_waits"] == 0
+    assert (
+        "Batch 0 failed: provider rate limit reached (provider asked to wait 900s); "
+        "continue with --start-batch 0"
+    ) in capsys.readouterr().err
+
+
+def test_no_retries_stops_at_the_first_rate_limit(
+    inputs: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch, sleeps: list[float]
+) -> None:
+    _, _, _, output = inputs
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--rate-limit-retries", "0"])
+    calls = rate_limited_ranker(monkeypatch, {0: 2.0})
+    assert cli.main() == 2
+    assert len(calls) == 1
+    assert sleeps == []
+    report = json.loads(output.read_text())["batches"][0]
+    assert report["retry_after_seconds"] == 2.0
+    assert report["rate_limit_waits"] == 0
+
+
+def test_retry_in_a_later_batch_keeps_earlier_results_and_finishes(
+    inputs: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch, sleeps: list[float]
+) -> None:
+    _, _, _, output = inputs
+    one_candidate_per_batch(inputs, monkeypatch)
+    calls = rate_limited_ranker(monkeypatch, {1: 4.0})
+    assert cli.main() == 0
+    assert calls == [["w0_1"], ["w2_3"], ["w2_3"]]
+    assert sleeps == [4.0]
+    result = json.loads(output.read_text())
+    assert [batch["status"] for batch in result["batches"]] == ["processed", "processed"]
+    assert [batch["rate_limit_waits"] for batch in result["batches"]] == [0, 1]
+    assert result["score_scope"] == "uncalibrated_batches"
+    assert result["ranking"]["responses_complete"] is True
+
+
+def test_rate_limit_that_outlasts_the_budget_keeps_earlier_batches(
+    inputs: tuple[Path, Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sleeps: list[float],
+) -> None:
+    _, _, _, output = inputs
+    one_candidate_per_batch(inputs, monkeypatch, "--rate-limit-retries", "1")
+    calls = rate_limited_ranker(monkeypatch, {1: None, 2: None})
+    assert cli.main() == 2
+    assert calls == [["w0_1"], ["w2_3"], ["w2_3"]]
+    assert sleeps == [5.0]
+    result = json.loads(output.read_text())
+    assert [batch["status"] for batch in result["batches"]] == ["processed", "failed"]
+    assert result["batches"][1]["rate_limit_waits"] == 1
+    assert [x["candidate"]["candidate_id"] for x in result["ranking"]["short"]] == ["w0_1"]
+    assert [x["candidate_id"] for x in result["ranking"]["missing"]] == ["w2_3"]
+    assert "continue with --start-batch 1 and a new output file" in capsys.readouterr().err
+
+
+def test_failure_after_a_wait_is_not_reported_as_a_rate_limit(
+    inputs: tuple[Path, Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sleeps: list[float],
+) -> None:
+    _, _, _, output = inputs
+    calls: list[int] = []
+
+    class LimitedThenInvalid:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def rank(self, words: Any, candidates: Any) -> GroqRankingResult:
+            calls.append(1)
+            if len(calls) == 1:
+                raise GroqRankingRateLimitError(2.0)
+            first = score(candidates[0])
+            return GroqRankingResult((first, first), None)
+
+    monkeypatch.setattr(cli, "GroqRanker", LimitedThenInvalid)
+    assert cli.main() == 2
+    assert calls == [1, 1]
+    assert sleeps == [2.0]
+    report = json.loads(output.read_text())["batches"][0]
+    assert report["error"] == "invalid assessment"
+    assert report["rate_limit_waits"] == 1
+    assert "retry_after_seconds" not in report
+    err = capsys.readouterr().err
+    assert "Batch 0 failed: invalid assessment" in err
+    assert "asked to wait" not in err
+    assert "--start-batch" not in err
+
+
+def test_rate_limit_text_without_the_typed_error_is_recorded_and_not_retried(
+    inputs: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch, sleeps: list[float]
 ) -> None:
     _, _, _, output = inputs
     calls: list[int] = []
@@ -301,10 +518,59 @@ def test_rate_limit_is_recorded_as_partial_and_never_retried(
     assert cli.main() == 2
     result = json.loads(output.read_text())
     assert calls == [1]
+    assert sleeps == []
     assert result["score_scope"] is None
     assert result["batches"][0]["error"] == "provider rate limit reached"
+    assert result["batches"][0]["retry_after_seconds"] is None
     assert result["batches"][0]["candidate_ids"] == ["w0_1", "w2_3"]
     assert len(result["ranking"]["missing"]) == 2
+
+
+def test_real_groq_client_rate_limit_reaches_the_retry_loop(
+    inputs: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch, sleeps: list[float]
+) -> None:
+    _, _, _, output = inputs
+    requests: list[httpx.Request] = []
+    assessments = [
+        {
+            "candidate_id": candidate_id,
+            "decision": "suitable",
+            "score": 70,
+            "reason": "A complete, clear point",
+            "evidence_start_word_index": start,
+            "evidence_end_word_index": start,
+        }
+        for candidate_id, start in (("w0_1", 0), ("w2_3", 2))
+    ]
+    body = {
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps({"assessments": assessments}),
+                },
+            }
+        ],
+        "usage": {"prompt_tokens": 120, "completion_tokens": 45},
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(429, headers={"retry-after": "2"}, text="fixture-secret")
+        return httpx.Response(200, json=body)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(cli, "GroqRanker", lambda key: GroqRanker(key, client=client))
+        assert cli.main() == 0
+    assert len(requests) == 2
+    assert requests[0].content == requests[1].content
+    assert sleeps == [2.0]
+    result = json.loads(output.read_text())
+    assert result["batches"][0]["rate_limit_waits"] == 1
+    assert result["ranking"]["responses_complete"] is True
+    assert "fixture-secret" not in output.read_text()
 
 
 @pytest.mark.parametrize("kind", ["unknown", "duplicate", "evidence"])
@@ -488,7 +754,11 @@ def test_provider_batch_errors_are_specific_static_and_safe(
     assert len(result["ranking"]["missing"]) == 2
     assert result["ranking"]["responses_complete"] is False
     assert output.stat().st_mode & 0o777 == 0o600
+    assert "retry_after_seconds" not in report
+    assert report["rate_limit_waits"] == 0
     captured = capsys.readouterr()
+    assert f"Batch 0 failed: {safe_reason}" in captured.err
+    assert "--start-batch" not in captured.err
     assert "fixture-secret" not in captured.out + captured.err
     assert "private-transcript" not in captured.out + captured.err
     assert "fixture-secret" not in json.dumps(report)

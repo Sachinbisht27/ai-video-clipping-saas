@@ -14,7 +14,7 @@ This project is experimental and is not yet a complete video-clipping service.
 
 ### Changed
 
-- Windowed suggestions wait and retry when the provider rate-limits a request.
+- Windowed suggestions and ranking wait and retry when the provider rate-limits a request.
 - A resumed run that reaches the last window exits with status 0. Invalid proposals are still counted but no longer mark a window for another attempt or change the exit status.
 - A starting window beyond the last window is an error.
 - Browser tests run on Node.js 26, set in `.nvmrc` and read by CI.
