@@ -6,8 +6,10 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 from pydantic_settings import SettingsError
@@ -19,9 +21,12 @@ from clipforge.services.groq_ranking import (
     GroqRankingError,
     GroqRankingRateLimitError,
 )
+from clipforge.services.openai_boundaries import ModelUsage
 from clipforge.services.ranking import (
     RankingAssessment,
+    RankingCandidate,
     RankingError,
+    RankingResult,
     build_ranking_candidates,
     validate_rankings,
 )
@@ -62,6 +67,88 @@ class _CandidatesData(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore")
 
     candidates: list[_CandidateData]
+
+
+def _matched_candidates(
+    words: Sequence[TranscriptWord], duration_ms: int, supplied: _CandidatesData
+) -> tuple[RankingCandidate, ...]:
+    """Rebuild the candidates from the transcript and reject a file that differs."""
+    proposals = tuple(
+        BoundaryProposal(item.start_word_index, item.end_word_index) for item in supplied.candidates
+    )
+    candidates = build_ranking_candidates(words, duration_ms, proposals)
+    for item, canonical in zip(supplied.candidates, candidates, strict=True):
+        clip = canonical.candidate
+        supplied_words = tuple((word.text, word.start_ms, word.end_ms) for word in item.words)
+        expected_words = tuple((word.text, word.start_ms, word.end_ms) for word in clip.words)
+        if (item.start_ms, item.end_ms) != (clip.start_ms, clip.end_ms) or (
+            supplied_words != expected_words
+        ):
+            raise RankingError("Candidates do not match the source transcript")
+    return candidates
+
+
+def _failed_report(
+    index: int,
+    candidate_ids: list[str],
+    reason: str,
+    detail: str | None,
+    hint: float | None,
+    waits: int,
+) -> dict[str, object]:
+    report: dict[str, object] = {
+        "index": index,
+        "candidate_ids": candidate_ids,
+        "status": "failed",
+        "error": reason,
+    }
+    if detail is not None:
+        report["detail"] = detail
+    if reason == _RATE_LIMIT_REASON:
+        report["retry_after_seconds"] = hint
+    report["rate_limit_waits"] = waits
+    return report
+
+
+def _assessed_report(
+    index: int,
+    candidate_ids: list[str],
+    check: RankingResult,
+    usage: ModelUsage | None,
+    waits: int,
+) -> dict[str, object]:
+    return {
+        "index": index,
+        "candidate_ids": candidate_ids,
+        "status": "processed" if check.responses_complete else "partial",
+        "short_order": [item.candidate.candidate_id for item in check.short],
+        "long_order": [item.candidate.candidate_id for item in check.long],
+        "missing_ids": [candidate.candidate_id for candidate in check.missing],
+        "usage": None if usage is None else asdict(usage),
+        "rate_limit_waits": waits,
+    }
+
+
+def _ranking_data(
+    ranking: RankingResult, candidates: Sequence[RankingCandidate], multiple_batches: bool
+) -> dict[str, Any]:
+    data = asdict(ranking)
+    if multiple_batches:
+        # Independent model calls do not provide calibrated scores. Keep aggregate
+        # entries in source input order; each report retains its own ranked order.
+        source_order = {candidate.candidate_id: i for i, candidate in enumerate(candidates)}
+        for group in ("short", "long"):
+            data[group] = sorted(
+                data[group],
+                key=lambda item: source_order[item["candidate"]["candidate_id"]],
+            )
+    return data
+
+
+def _score_scope(assessed: bool, multiple_batches: bool) -> str | None:
+    if not assessed:
+        return None
+    return "uncalibrated_batches" if multiple_batches else "single_batch"
 
 
 def main() -> int:
@@ -109,19 +196,7 @@ def main() -> int:
         )
         words = tuple(TranscriptWord(**word.model_dump()) for word in transcript.words)
         supplied = _CandidatesData.model_validate_json(args.candidates.read_text(encoding="utf-8"))
-        proposals = tuple(
-            BoundaryProposal(item.start_word_index, item.end_word_index)
-            for item in supplied.candidates
-        )
-        candidates = build_ranking_candidates(words, duration_ms, proposals)
-        for item, canonical in zip(supplied.candidates, candidates, strict=True):
-            clip = canonical.candidate
-            supplied_words = tuple((word.text, word.start_ms, word.end_ms) for word in item.words)
-            expected_words = tuple((word.text, word.start_ms, word.end_ms) for word in clip.words)
-            if (item.start_ms, item.end_ms) != (clip.start_ms, clip.end_ms) or (
-                supplied_words != expected_words
-            ):
-                raise RankingError("Candidates do not match the source transcript")
+        candidates = _matched_candidates(words, duration_ms, supplied)
         boundary_variants = group_boundary_variants(candidates)
         total_batches = (len(candidates) + args.batch_size - 1) // args.batch_size
         if args.start_batch > total_batches or (candidates and args.start_batch == total_batches):
@@ -181,45 +256,14 @@ def main() -> int:
                     )
                 break
             if reason is not None:
-                report: dict[str, object] = {
-                    "index": index,
-                    "candidate_ids": candidate_ids,
-                    "status": "failed",
-                    "error": reason,
-                }
-                if detail is not None:
-                    report["detail"] = detail
-                if reason == _RATE_LIMIT_REASON:
-                    report["retry_after_seconds"] = hint
-                report["rate_limit_waits"] = waits
-                reports.append(report)
+                reports.append(_failed_report(index, candidate_ids, reason, detail, hint, waits))
                 failed_batch = (index, reason, hint)
                 break
             assessments.extend(response.assessments)
-            reports.append(
-                {
-                    "index": index,
-                    "candidate_ids": candidate_ids,
-                    "status": "processed" if check.responses_complete else "partial",
-                    "short_order": [item.candidate.candidate_id for item in check.short],
-                    "long_order": [item.candidate.candidate_id for item in check.long],
-                    "missing_ids": [candidate.candidate_id for candidate in check.missing],
-                    "usage": None if response.usage is None else asdict(response.usage),
-                    "rate_limit_waits": waits,
-                }
-            )
+            reports.append(_assessed_report(index, candidate_ids, check, response.usage, waits))
     ranking = validate_rankings(words, duration_ms, candidates, assessments)
     multiple_batches = sum(report["status"] != "failed" for report in reports) > 1
-    ranking_data = asdict(ranking)
-    if multiple_batches:
-        # Independent model calls do not provide calibrated scores. Keep aggregate
-        # entries in source input order; each report retains its own ranked order.
-        source_order = {candidate.candidate_id: i for i, candidate in enumerate(candidates)}
-        for group in ("short", "long"):
-            ranking_data[group] = sorted(
-                ranking_data[group],
-                key=lambda item: source_order[item["candidate"]["candidate_id"]],
-            )
+    ranking_data = _ranking_data(ranking, candidates, multiple_batches)
     try:
         descriptor = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -231,13 +275,7 @@ def main() -> int:
                         "audio_duration_ms": duration_ms,
                         "total_batches": total_batches,
                         "batch_size": args.batch_size,
-                        "score_scope": (
-                            None
-                            if not assessments
-                            else "uncalibrated_batches"
-                            if multiple_batches
-                            else "single_batch"
-                        ),
+                        "score_scope": _score_scope(bool(assessments), multiple_batches),
                         "batches": reports,
                         "boundary_variants": boundary_variants,
                         "ranking": ranking_data,
