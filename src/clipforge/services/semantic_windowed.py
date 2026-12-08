@@ -68,6 +68,14 @@ class WindowedResult:
     processing_complete: bool
 
 
+class StartWindowError(ValueError):
+    """The starting window is past the last; ``total_windows`` is how many there are."""
+
+    def __init__(self, total_windows: int) -> None:
+        super().__init__("Starting window is beyond the transcript")
+        self.total_windows = total_windows
+
+
 _FAILURE_REASONS = {
     "Model provider rejected the request (HTTP 429)": "provider rate limit reached",
     "Model provider rejected the request (HTTP 413)": "provider rejected request size",
@@ -120,7 +128,7 @@ def analyze_windows(
     validate_proposals(items, duration_ms, ())
     windows = make_windows(items, window_ms=window_ms, overlap_ms=overlap_ms, max_words=max_words)
     if start_window > len(windows) or (windows and start_window == len(windows)):
-        raise ValueError("Starting window is beyond the transcript")
+        raise StartWindowError(len(windows))
     stop = len(windows) if max_windows is None else min(len(windows), start_window + max_windows)
     selected: list[SemanticCandidate] = []
     seen: set[tuple[int, int]] = set()

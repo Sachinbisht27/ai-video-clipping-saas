@@ -661,6 +661,46 @@ def test_windowed_cli_resumed_to_the_last_window_exits_cleanly(
     assert capsys.readouterr().err == ""
 
 
+def test_windowed_cli_names_the_last_window_when_the_start_is_past_it(
+    inputs: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    output = _long_inputs(inputs)
+    requests: list[int] = []
+
+    class FakeGroq:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def propose(
+            self,
+            words: Any,
+            *,
+            first_word_index: int = 0,
+            duration_mode: str = "both",
+            input_format: str = "segments",
+        ) -> BoundaryResult:
+            requests.append(first_word_index)
+            return BoundaryResult((), None)
+
+    monkeypatch.setattr(cli, "GroqBoundaryProposer", FakeGroq)
+    _windowed_args(inputs, monkeypatch)
+    assert cli.main() == 0
+    total = json.loads(output.read_text())["windowing"]["total_windows"]
+    assert total > 1 and len(requests) == total
+    capsys.readouterr()
+
+    later = output.with_name("later.json")
+    _windowed_args((inputs[0], inputs[1], later), monkeypatch, "--start-window", str(total))
+    assert cli.main() == 1
+    assert capsys.readouterr().err == (
+        f"Error: starting window is beyond the transcript; the last window is {total - 1}\n"
+    )
+    assert not later.exists()
+    assert len(requests) == total
+
+
 def test_windowed_cli_waits_and_retries_a_rate_limited_window(
     inputs: tuple[Path, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
