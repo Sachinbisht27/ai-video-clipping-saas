@@ -12,6 +12,7 @@ This project is experimental and is not yet a complete video-clipping service.
 - Playwright browser tests, a Bruno health request and development guides.
 - A merge command that combines candidate files from separate runs and removes repeated ranges.
 - A merge command that combines ranking files from separate runs and lists the batches still to rank. Scores from different batches stay separate.
+- `rank` and `merge-rankings` steps in the local workflow command. Ranking files are saved in the job's `rankings/` folder, apart from the candidate files.
 
 ### Changed
 
@@ -24,7 +25,7 @@ This project is experimental and is not yet a complete video-clipping service.
 ### Known limitations
 
 - The homepage example uses sample content. Sign-in and a connected creator dashboard are not implemented.
-- Suggestions are unranked and may be empty or incomplete. Creators must review context, speaker labels and boundaries before exporting.
+- Suggestions are unranked unless the experimental ranking step is run, and its scores are not comparable across batches. Suggestions may be empty or incomplete. Creators must review context, speaker labels and boundaries before exporting.
 - Long recordings may need more than one run when a provider quota runs out. Merging removes only identical ranges; similar suggestions remain separate.
 - One long video was processed across multiple runs; its suggestions have not all been reviewed. Laughter, overlapping speech and natural endings need further listening validation.
 - Video export supports only certain audio and video timelines; check the exported clip and sound.

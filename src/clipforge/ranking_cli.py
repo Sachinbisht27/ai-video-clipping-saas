@@ -151,17 +151,8 @@ def _score_scope(assessed: bool, multiple_batches: bool) -> str | None:
     return "uncalibrated_batches" if multiple_batches else "single_batch"
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Experimentally rank candidate transcripts using Groq. "
-            "Transcript text is sent to Groq and may use API credits."
-        )
-    )
-    parser.add_argument("transcript", type=Path, help="Source transcript JSON")
-    parser.add_argument("audio", type=Path, help="WAV used to produce the transcript")
-    parser.add_argument("candidates", type=Path, help="Candidate JSON for this transcript")
-    parser.add_argument("output", type=Path, help="Path for a new private ranking JSON file")
+def _batch_options(parser: argparse.ArgumentParser) -> None:
+    """Add the batch and rate-limit options; the workflow command offers the same ones."""
     parser.add_argument("--batch-size", type=int, default=4, help="Candidates per request (1–8)")
     parser.add_argument("--start-batch", type=int, default=0, help="First batch index")
     parser.add_argument("--max-batches", type=int, default=1, help="Maximum batches in this run")
@@ -174,13 +165,31 @@ def main() -> int:
             f"(default: {_DEFAULT_RATE_LIMIT_RETRIES}; 0 stops at once)"
         ),
     )
+
+
+def _valid_batch_options(args: argparse.Namespace) -> bool:
+    return bool(
+        1 <= args.batch_size <= 8
+        and args.start_batch >= 0
+        and args.max_batches > 0
+        and args.rate_limit_retries >= 0
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Experimentally rank candidate transcripts using Groq. "
+            "Transcript text is sent to Groq and may use API credits."
+        )
+    )
+    parser.add_argument("transcript", type=Path, help="Source transcript JSON")
+    parser.add_argument("audio", type=Path, help="WAV used to produce the transcript")
+    parser.add_argument("candidates", type=Path, help="Candidate JSON for this transcript")
+    parser.add_argument("output", type=Path, help="Path for a new private ranking JSON file")
+    _batch_options(parser)
     args = parser.parse_args()
-    if (
-        not 1 <= args.batch_size <= 8
-        or args.start_batch < 0
-        or args.max_batches <= 0
-        or args.rate_limit_retries < 0
-    ):
+    if not _valid_batch_options(args):
         print("Error: invalid batch settings", file=sys.stderr)
         return 1
     if args.output.exists() or args.output.is_symlink() or not args.output.parent.is_dir():

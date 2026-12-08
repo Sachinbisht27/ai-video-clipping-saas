@@ -1,12 +1,22 @@
 """Exercise orchestration, failure handling, and explicit review boundaries."""
 
+import importlib
+import json
+import wave
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
 from pydantic import SecretStr
 
-from clipforge import workflow_cli
+from clipforge import ranking_cli, semantic_candidates_cli, workflow_cli
+from clipforge.services.groq_ranking import GroqRankingResult
+from clipforge.services.openai_boundaries import BoundaryResult, ModelUsage
+from clipforge.services.ranking import RankingAssessment
+from clipforge.services.semantic_candidates import BoundaryProposal
+
+GROQ_NOTICE = "Transcript text will be sent to Groq; requests may incur charges."
 
 
 def _args(monkeypatch, *args: str) -> None:
@@ -298,3 +308,352 @@ def test_merge_needs_a_job_directory_with_candidate_files(tmp_path: Path, monkey
     _args(monkeypatch, "merge", str(job), str(tmp_path / "merged.json"))
     assert workflow_cli.main() == 1
     run.assert_not_called()
+
+
+def test_rank_saves_a_run_file_apart_from_the_candidate_files(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    job = tmp_path / "job"
+    job.mkdir()
+    said_before_the_step: list[str] = []
+
+    def step(*_: str) -> int:
+        said_before_the_step.append(capsys.readouterr().out)
+        return 0
+
+    run = Mock(side_effect=step)
+    monkeypatch.setattr(workflow_cli, "_run", run)
+    _args(monkeypatch, "rank", str(job))
+    assert workflow_cli.main() == 0
+    assert run.call_args.args == (
+        "clipforge.ranking_cli",
+        str(job / "transcript.json"),
+        str(job / "audio.wav"),
+        str(job / "candidates.json"),
+        str(job / "rankings" / "run-001.json"),
+        "--batch-size",
+        "4",
+        "--start-batch",
+        "0",
+        "--max-batches",
+        "1",
+        "--rate-limit-retries",
+        "5",
+    )
+    assert (job / "rankings").stat().st_mode & 0o777 == 0o700
+    assert GROQ_NOTICE in said_before_the_step[0]
+    assert capsys.readouterr().err == ""
+
+
+def test_rank_forwards_the_candidate_file_and_batch_options(tmp_path: Path, monkeypatch) -> None:
+    job = tmp_path / "job"
+    job.mkdir()
+    run = Mock(return_value=0)
+    monkeypatch.setattr(workflow_cli, "_run", run)
+    options = (
+        "--batch-size",
+        "8",
+        "--start-batch",
+        "3",
+        "--max-batches",
+        "20",
+        "--rate-limit-retries",
+        "0",
+    )
+    _args(monkeypatch, "rank", str(job), "--candidates", str(job / "merged.json"), *options)
+    assert workflow_cli.main() == 0
+    assert run.call_args.args[3] == str(job / "merged.json")
+    assert run.call_args.args[5:] == options
+
+
+def test_each_rank_run_gets_the_number_after_the_last_saved_run(
+    tmp_path: Path, monkeypatch
+) -> None:
+    job = tmp_path / "job"
+    rankings = job / "rankings"
+    rankings.mkdir(parents=True)
+    others = ("run-002.json", "run-10.json", "merged.json", "run-x.json", "run-99.txt")
+    for name in others:
+        (rankings / name).write_text("kept")
+    run = Mock(return_value=0)
+    monkeypatch.setattr(workflow_cli, "_run", run)
+    _args(monkeypatch, "rank", str(job))
+    assert workflow_cli.main() == 0
+    assert run.call_args.args[4] == str(rankings / "run-011.json")
+    assert all((rankings / name).read_text() == "kept" for name in others)
+
+
+@pytest.mark.parametrize("status", [0, 1, 2])
+def test_rank_returns_the_ranking_status_and_explains_only_a_partial_run(
+    tmp_path: Path, monkeypatch, capsys, status: int
+) -> None:
+    job = tmp_path / "job"
+    job.mkdir()
+    monkeypatch.setattr(workflow_cli, "_run", Mock(return_value=status))
+    _args(monkeypatch, "rank", str(job))
+    assert workflow_cli.main() == status
+    error = capsys.readouterr().err
+    assert ("Ranking is incomplete" in error) == (status == 2)
+    assert ("merge-rankings" in error and "--start-batch" in error) == (status == 2)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        ("--batch-size", "0"),
+        ("--batch-size", "9"),
+        ("--start-batch", "-1"),
+        ("--max-batches", "0"),
+        ("--rate-limit-retries", "-1"),
+    ],
+)
+def test_invalid_batch_settings_stop_before_any_step(
+    tmp_path: Path, monkeypatch, capsys, option: tuple[str, str]
+) -> None:
+    job = tmp_path / "job"
+    job.mkdir()
+    run = Mock()
+    monkeypatch.setattr(workflow_cli, "_run", run)
+    _args(monkeypatch, "rank", str(job), *option)
+    assert workflow_cli.main() == 1
+    run.assert_not_called()
+    assert not (job / "rankings").exists()
+    captured = capsys.readouterr()
+    assert GROQ_NOTICE not in captured.out
+    assert "invalid batch settings" in captured.err
+
+
+def test_rank_needs_a_job_directory_and_a_real_rankings_folder(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    run = Mock()
+    monkeypatch.setattr(workflow_cli, "_run", run)
+    job = tmp_path / "job"
+    _args(monkeypatch, "rank", str(job))
+    assert workflow_cli.main() == 1
+    job.mkdir()
+    (tmp_path / "link").symlink_to(job, target_is_directory=True)
+    _args(monkeypatch, "rank", str(tmp_path / "link"))
+    assert workflow_cli.main() == 1
+    assert not (job / "rankings").exists()
+    (job / "rankings").write_text("not a folder")
+    _args(monkeypatch, "rank", str(job))
+    assert workflow_cli.main() == 1
+    assert (job / "rankings").read_text() == "not a folder"
+    (job / "rankings").unlink()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (job / "rankings").symlink_to(elsewhere, target_is_directory=True)
+    assert workflow_cli.main() == 1
+    assert list(elsewhere.iterdir()) == []
+    run.assert_not_called()
+    captured = capsys.readouterr()
+    assert GROQ_NOTICE not in captured.out
+    assert captured.err.count("Error: ") == 4
+
+
+def test_merge_rankings_combines_the_saved_runs_oldest_first(tmp_path: Path, monkeypatch) -> None:
+    job = tmp_path / "job"
+    rankings = job / "rankings"
+    rankings.mkdir(parents=True)
+    for name in ("run-010.json", "run-002.json", "run-1.json", "merged.json", "notes.json"):
+        (rankings / name).touch()
+    run = Mock(return_value=0)
+    monkeypatch.setattr(workflow_cli, "_run", run)
+    _args(monkeypatch, "merge-rankings", str(job), str(rankings / "all.json"))
+    assert workflow_cli.main() == 0
+    assert run.call_args.args == (
+        "clipforge.merge_rankings_cli",
+        str(job / "transcript.json"),
+        str(job / "candidates.json"),
+        str(rankings / "all.json"),
+        str(rankings / "run-1.json"),
+        str(rankings / "run-002.json"),
+        str(rankings / "run-010.json"),
+    )
+
+
+def test_merge_rankings_uses_the_listed_files_and_returns_the_merge_status(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    job = tmp_path / "job"
+    (job / "rankings").mkdir(parents=True)
+    (job / "rankings" / "run-001.json").touch()
+    run = Mock(return_value=2)
+    monkeypatch.setattr(workflow_cli, "_run", run)
+    _args(
+        monkeypatch,
+        "merge-rankings",
+        str(job),
+        str(tmp_path / "merged.json"),
+        "first.json",
+        "second.json",
+        "--candidates",
+        str(job / "merged.json"),
+    )
+    assert workflow_cli.main() == 2
+    assert run.call_args.args == (
+        "clipforge.merge_rankings_cli",
+        str(job / "transcript.json"),
+        str(job / "merged.json"),
+        str(tmp_path / "merged.json"),
+        "first.json",
+        "second.json",
+    )
+    assert GROQ_NOTICE not in capsys.readouterr().out
+
+
+def test_merged_ranking_cannot_be_saved_beside_the_candidate_files(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    job = tmp_path / "job"
+    (job / "rankings").mkdir(parents=True)
+    (job / "rankings" / "run-001.json").touch()
+    (tmp_path / "link").symlink_to(job, target_is_directory=True)
+    run = Mock(return_value=0)
+    monkeypatch.setattr(workflow_cli, "_run", run)
+    beside = (
+        job / "ranking.json",
+        job / "rankings" / ".." / "ranking.json",
+        tmp_path / "link" / "ranking.json",
+    )
+    for output in beside:
+        _args(monkeypatch, "merge-rankings", str(job), str(output))
+        assert workflow_cli.main() == 1
+    monkeypatch.chdir(job)
+    _args(monkeypatch, "merge-rankings", ".", "ranking.json")
+    assert workflow_cli.main() == 1
+    run.assert_not_called()
+    assert capsys.readouterr().err.count(f"save the merged ranking in {job / 'rankings'}") == 3
+    for output in (job / "rankings" / "merged.json", tmp_path / "merged.json"):
+        _args(monkeypatch, "merge-rankings", str(job), str(output))
+        assert workflow_cli.main() == 0
+        assert run.call_args.args[3] == str(output)
+
+
+def test_merge_rankings_needs_a_job_directory_with_ranking_files(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    run = Mock()
+    monkeypatch.setattr(workflow_cli, "_run", run)
+    job = tmp_path / "job"
+    output = str(tmp_path / "merged.json")
+    _args(monkeypatch, "merge-rankings", str(job), output)
+    assert workflow_cli.main() == 1
+    job.mkdir()
+    assert workflow_cli.main() == 1
+    (job / "rankings").mkdir()
+    (job / "rankings" / "merged.json").touch()
+    assert workflow_cli.main() == 1
+    (job / "rankings").rename(tmp_path / "moved")
+    (tmp_path / "moved" / "run-001.json").touch()
+    (job / "rankings").symlink_to(tmp_path / "moved", target_is_directory=True)
+    assert workflow_cli.main() == 1
+    run.assert_not_called()
+    error = capsys.readouterr().err
+    assert error.count("choose an existing workflow directory") == 1
+    assert error.count("no ranking files found") == 3
+
+
+def test_ranking_steps_run_the_real_commands_and_leave_the_candidate_merge_working(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Every step runs its own command in this process; only the providers are simulated."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    (tmp_path / ".env").write_text("GROQ_API_KEY=fixture-groq\n")
+    job = tmp_path / "job"
+    job.mkdir()
+    with wave.open(str(job / "audio.wav"), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(100)
+        wav.writeframes(b"\x00\x00" * 160_000)
+    (job / "transcript.json").write_text(
+        json.dumps(
+            {
+                "words": [
+                    {"text": f"word-{i}", "start_ms": t, "end_ms": t + 1000}
+                    for i, t in enumerate(range(0, 1_500_001, 100_000))
+                ]
+            }
+        )
+    )
+
+    class FakeProposer:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def propose(self, words: Any, *, first_word_index: int = 0, **_: object) -> BoundaryResult:
+            return BoundaryResult(
+                (BoundaryProposal(first_word_index, first_word_index),), ModelUsage(10, 5)
+            )
+
+    class FakeRanker:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def rank(self, words: Any, candidates: Any) -> GroqRankingResult:
+            return GroqRankingResult(
+                tuple(
+                    RankingAssessment(
+                        candidate_id=candidate.candidate_id,
+                        decision="suitable",
+                        score=70,
+                        reason="reason",
+                        evidence_start_word_index=candidate.candidate.start_word_index,
+                        evidence_end_word_index=candidate.candidate.start_word_index,
+                    )
+                    for candidate in candidates
+                ),
+                ModelUsage(100, 30, 12),
+            )
+
+    monkeypatch.setattr(semantic_candidates_cli, "GroqBoundaryProposer", FakeProposer)
+    monkeypatch.setattr(ranking_cli, "GroqRanker", FakeRanker)
+
+    def step(module: str, *arguments: str) -> int:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr("sys.argv", [module, *arguments])
+            return int(importlib.import_module(module).main())
+
+    monkeypatch.setattr(workflow_cli, "_run", step)
+
+    def workflow(*arguments: str) -> int:
+        _args(monkeypatch, *arguments)
+        return workflow_cli.main()
+
+    merged_candidates = str(job / "merged.json")
+    assert workflow("resume", str(job), str(job / "candidates.json"), "--start-window", "0") == 2
+    assert (
+        workflow("resume", str(job), str(job / "more.json"), "--start-window", "1", "--all-windows")
+        == 0
+    )
+    assert workflow("merge", str(job), merged_candidates) == 0
+    capsys.readouterr()
+
+    ranked = ("rank", str(job), "--candidates", merged_candidates, "--batch-size", "2")
+    assert workflow(*ranked) == 2
+    assert workflow(*ranked, "--start-batch", "1", "--max-batches", "50") == 2
+    assert capsys.readouterr().err.count("Ranking is incomplete") == 2
+    rankings = job / "rankings"
+    assert sorted(path.name for path in rankings.iterdir()) == ["run-001.json", "run-002.json"]
+    first = json.loads((rankings / "run-001.json").read_text())
+    assert first["total_batches"] > 2
+    assert [batch["index"] for batch in first["batches"]] == [0]
+    assert (rankings / "run-001.json").stat().st_mode & 0o777 == 0o600
+
+    for name in ("merged.json", "merged-again.json"):
+        assert (
+            workflow(
+                "merge-rankings", str(job), str(rankings / name), "--candidates", merged_candidates
+            )
+            == 0
+        )
+        merged = json.loads((rankings / name).read_text())
+        assert merged["merged_from"] == ["run-001.json", "run-002.json"]
+        assert merged["remaining_batches"] == []
+        assert merged["ranking"]["responses_complete"] is True
+        assert len(merged["batches"]) == first["total_batches"]
+
+    assert workflow("merge", str(job), str(job / "after-ranking.json")) == 0

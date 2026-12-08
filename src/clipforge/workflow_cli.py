@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -10,8 +11,14 @@ from pathlib import Path
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
 
+from clipforge.ranking_cli import _batch_options, _valid_batch_options
 from clipforge.semantic_candidates_cli import Settings as BoundarySettings
 from clipforge.transcribe_cli import Settings as TranscriptionSettings
+
+# Ranking files stay in their own folder: the candidate merge reads every JSON file
+# directly in the job directory and stops on one that is not a candidate file.
+_RANKINGS = "rankings"
+_RANKING_RUN = re.compile(r"run-(\d+)\.json")
 
 
 def _run(module: str, *arguments: str) -> int:
@@ -21,6 +28,19 @@ def _run(module: str, *arguments: str) -> int:
     except OSError:
         print("Error: could not start a workflow step", file=sys.stderr)
         return 1
+
+
+def _ranking_runs(job: Path) -> list[tuple[int, Path]]:
+    """Ranking files the rank step saved for this job, oldest first."""
+    folder = job / _RANKINGS
+    if folder.is_symlink() or not folder.is_dir():
+        return []
+    runs = []
+    for path in folder.iterdir():
+        match = _RANKING_RUN.fullmatch(path.name)
+        if match:
+            runs.append((int(match.group(1)), path))
+    return sorted(runs)
 
 
 def _window_options(parser: argparse.ArgumentParser) -> None:
@@ -79,6 +99,28 @@ def main() -> int:
         nargs="*",
         help="Candidate files to combine (default: every other JSON file in the job directory)",
     )
+    rank = actions.add_parser("rank", help="Rank the job's candidates in a new ranking file")
+    rank.add_argument("job", type=Path, help="Prepared output directory")
+    rank.add_argument(
+        "--candidates", type=Path, help="Candidate JSON to rank (default: JOB/candidates.json)"
+    )
+    _batch_options(rank)
+    merge_rankings = actions.add_parser(
+        "merge-rankings", help="Combine ranking files from separate runs, without a provider"
+    )
+    merge_rankings.add_argument("job", type=Path, help="Prepared output directory")
+    merge_rankings.add_argument("output", type=Path, help="New merged ranking JSON file")
+    merge_rankings.add_argument(
+        "rankings",
+        type=Path,
+        nargs="*",
+        help="Ranking files to combine (default: every file the rank step saved for the job)",
+    )
+    merge_rankings.add_argument(
+        "--candidates",
+        type=Path,
+        help="Candidate JSON the rankings were made from (default: JOB/candidates.json)",
+    )
     export = actions.add_parser("export", help="Export a manually reviewed time range")
     export.add_argument("video", type=Path, help="Original MP4 used in preparation")
     export.add_argument("job", type=Path, help="Prepared output directory")
@@ -127,6 +169,73 @@ def main() -> int:
             str(transcript),
             str(args.output),
             *(str(path) for path in runs),
+        )
+    if args.action == "rank":
+        if not args.job.is_dir() or args.job.is_symlink():
+            print("Error: choose an existing workflow directory", file=sys.stderr)
+            return 1
+        if not _valid_batch_options(args):
+            print("Error: invalid batch settings", file=sys.stderr)
+            return 1
+        folder = args.job / _RANKINGS
+        try:
+            folder.mkdir(mode=0o700, exist_ok=True)
+            if folder.is_symlink():
+                raise NotADirectoryError
+            saved = _ranking_runs(args.job)
+        except OSError:
+            print(f"Error: {folder} must be a directory", file=sys.stderr)
+            return 1
+        output = folder / f"run-{saved[-1][0] + 1 if saved else 1:03d}.json"
+        print("Transcript text will be sent to Groq; requests may incur charges.", flush=True)
+        status = _run(
+            "clipforge.ranking_cli",
+            str(args.job / "transcript.json"),
+            str(args.job / "audio.wav"),
+            str(args.candidates or args.job / "candidates.json"),
+            str(output),
+            "--batch-size",
+            str(args.batch_size),
+            "--start-batch",
+            str(args.start_batch),
+            "--max-batches",
+            str(args.max_batches),
+            "--rate-limit-retries",
+            str(args.rate_limit_retries),
+        )
+        if status == 2:
+            print(
+                "Ranking is incomplete. Run merge-rankings to list the batches still to rank, "
+                "then continue with rank and --start-batch. Existing files were kept.",
+                file=sys.stderr,
+            )
+        return status
+    if args.action == "merge-rankings":
+        if not args.job.is_dir() or args.job.is_symlink():
+            print("Error: choose an existing workflow directory", file=sys.stderr)
+            return 1
+        try:
+            beside_candidates = args.output.parent.resolve() == args.job.resolve()
+            rankings = args.rankings or [path for _, path in _ranking_runs(args.job)]
+        except OSError, RuntimeError:
+            print("Error: could not read the workflow directory", file=sys.stderr)
+            return 1
+        if beside_candidates:
+            print(
+                f"Error: save the merged ranking in {args.job / _RANKINGS} or outside the "
+                "workflow directory, not beside the candidate files",
+                file=sys.stderr,
+            )
+            return 1
+        if not rankings:
+            print("Error: no ranking files found for the workflow directory", file=sys.stderr)
+            return 1
+        return _run(
+            "clipforge.merge_rankings_cli",
+            str(args.job / "transcript.json"),
+            str(args.candidates or args.job / "candidates.json"),
+            str(args.output),
+            *(str(path) for path in rankings),
         )
     if args.action == "export":
         if not args.job.is_dir() or args.job.is_symlink():

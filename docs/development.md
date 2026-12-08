@@ -51,6 +51,20 @@ uv run python -m clipforge.workflow_cli merge outputs/my-job outputs/my-job/merg
 
 This merges every JSON file in the job directory except the transcript. To merge only some, list them after the output; a file that is not a windowed candidate file stops the merge. The command runs locally, checks each candidate against the transcript, removes repeated word ranges and keeps similar ones. It exits with 2 while windows remain unprocessed.
 
+Ranking is optional and experimental. It sends candidate transcript text to Groq again:
+
+```sh
+uv run python -m clipforge.workflow_cli rank outputs/my-job --candidates outputs/my-job/merged.json --max-batches 10
+```
+
+Each run saves a new file in `outputs/my-job/rankings/`, apart from the candidate files. Without `--candidates` it ranks `candidates.json`. The default is one batch of four candidates; the options, scores and limits are those of the [ranking command](#rank-candidates). Exit code 2 means some candidates are not ranked yet. Continue with `--start-batch N`, keeping the same candidate file and batch size, then combine the runs:
+
+```sh
+uv run python -m clipforge.workflow_cli merge-rankings outputs/my-job outputs/my-job/rankings/merged.json --candidates outputs/my-job/merged.json
+```
+
+This runs locally and names the batches still to rank. It merges every run saved for the job; to merge only some, list them after the output. Save the merged file in `rankings/` or outside the job directory, because the candidate merge reads every JSON file directly in the job directory. Scores from different batches are not comparable, so the merged file is not a leaderboard.
+
 Other failures also leave completed files in place; use a new job directory for a fresh run.
 
 Suggestions may be empty, incomplete, or have incorrect speaker labels. Listen to the opening and ending—including any reactions or laughter—before choosing a range. The workflow does not automatically select or trim clips.
@@ -149,7 +163,7 @@ If the audio continues briefly after the picture ends, the default is to reject 
 
 ## Rank candidates
 
-The experimental ranking command sends candidate transcript text and nearby context to Groq. It uses `GROQ_API_KEY`, and requests may use account quota or incur charges. Use the same source transcript, WAV and candidate JSON that belong together:
+The experimental ranking command sends candidate transcript text and nearby context to Groq. It uses `GROQ_API_KEY`, and requests may use account quota or incur charges. For a job made by the local workflow, the [`rank` and `merge-rankings` steps](#try-the-local-clipping-workflow) fill in the file paths. Otherwise, use the same source transcript, WAV and candidate JSON that belong together:
 
 ```sh
 uv run python -m clipforge.ranking_cli outputs/transcript.json outputs/audio.wav outputs/ai-candidates.json outputs/ranking.json
