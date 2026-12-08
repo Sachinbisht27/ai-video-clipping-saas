@@ -17,7 +17,7 @@ from clipforge.candidates_cli import _TranscriptData
 from clipforge.services.groq_boundaries import GroqBoundaryError, GroqBoundaryProposer
 from clipforge.services.openai_boundaries import OpenAIBoundaryError, OpenAIBoundaryProposer
 from clipforge.services.semantic_candidates import SemanticCandidateError, validate_proposals
-from clipforge.services.semantic_windowed import WindowedResult, analyze_windows
+from clipforge.services.semantic_windowed import StartWindowError, WindowedResult, analyze_windows
 from clipforge.services.transcript_windows import TranscriptWindowError
 from clipforge.services.transcription import InvalidAudioError, TranscriptWord, _wav_duration
 
@@ -186,6 +186,10 @@ def main() -> int:
             return 1
         except ValidationError, SettingsError, OSError, UnicodeError:
             print("Error: could not load boundary selection settings", file=sys.stderr)
+            return 1
+        except StartWindowError as exc:
+            hint = f"; the last window is {exc.total_windows - 1}" if exc.total_windows else ""
+            print(f"Error: starting window is beyond the transcript{hint}", file=sys.stderr)
             return 1
         except TranscriptWindowError, ValueError:
             print("Error: invalid window selection or transcript", file=sys.stderr)

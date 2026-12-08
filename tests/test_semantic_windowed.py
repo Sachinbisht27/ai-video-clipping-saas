@@ -13,7 +13,7 @@ from clipforge.services.groq_boundaries import (
 )
 from clipforge.services.openai_boundaries import BoundaryResult, ModelUsage
 from clipforge.services.semantic_candidates import BoundaryProposal
-from clipforge.services.semantic_windowed import analyze_windows
+from clipforge.services.semantic_windowed import StartWindowError, analyze_windows
 from clipforge.services.transcription import TranscriptWord
 
 
@@ -208,6 +208,21 @@ def test_invalid_settings_rejected_before_provider(kwargs: dict[str, object]) ->
     proposer = FakeProposer({})
     with pytest.raises(ValueError):
         analyze_windows(_words(10), 10_000, proposer, **kwargs)  # type: ignore[arg-type]
+    assert proposer.calls == []
+
+
+@pytest.mark.parametrize("past_the_last", [0, 50])
+def test_start_window_past_the_last_reports_how_many_windows_there_are(
+    past_the_last: int,
+) -> None:
+    words = _words(10)
+    sizes = {"window_ms": 6000, "overlap_ms": 3000, "max_words": 100}
+    total = analyze_windows(words, 10_000, FakeProposer({}), **sizes).total_windows
+    assert total > 1
+    proposer = FakeProposer({})
+    with pytest.raises(StartWindowError) as error:
+        analyze_windows(words, 10_000, proposer, start_window=total + past_the_last, **sizes)
+    assert error.value.total_windows == total
     assert proposer.calls == []
 
 
