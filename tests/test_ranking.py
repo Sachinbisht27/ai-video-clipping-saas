@@ -10,6 +10,7 @@ from clipforge.services.ranking import (
     RankingCandidate,
     RankingError,
     build_ranking_candidates,
+    screen_assessments,
     validate_rankings,
 )
 from clipforge.services.semantic_candidates import BoundaryProposal
@@ -132,31 +133,36 @@ def test_empty_input_is_valid_and_no_scores_are_invented() -> None:
     assert not result.short and not result.long and not result.missing
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        assessment("unknown"),
-        assessment("w0_19", decision="unknown"),
-        assessment("w0_19", score=True),
-        assessment("w0_19", score=-1),
-        assessment("w0_19", score=101),
-        assessment("w0_19", score=1.5),
-        assessment("w0_19", score=None),
-        assessment("w0_19", decision="unsuitable", score=10),
-        assessment("w0_19", decision="uncertain", score=10),
-        assessment("w0_19", reason=" "),
-        assessment("w0_19", reason="x" * 501),
-        assessment("w0_19", evidence_start=-1),
-        assessment("w0_19", evidence_start=10, evidence_end=9),
-        assessment("w0_19", evidence_start=0, evidence_end=20),
-        assessment("w0_19", evidence_start=True),
-        assessment("w0_19", evidence_start=None, evidence_end=1),
-        assessment("w0_19", evidence_start=None, evidence_end=None),
-        assessment(
-            "w0_19", decision="unsuitable", score=None, evidence_start=None, evidence_end=None
-        ),
-    ],
-)
+INVALID = [
+    assessment("unknown"),
+    assessment("w0_19", decision="unknown"),
+    assessment("w0_19", score=True),
+    assessment("w0_19", score=-1),
+    assessment("w0_19", score=101),
+    assessment("w0_19", score=1.5),
+    assessment("w0_19", score=None),
+    assessment("w0_19", decision="unsuitable", score=10),
+    assessment("w0_19", decision="uncertain", score=10),
+    assessment("w0_19", reason=" "),
+    assessment("w0_19", reason="x" * 501),
+    assessment("w0_19", evidence_start=-1),
+    assessment("w0_19", evidence_start=10, evidence_end=9),
+    assessment("w0_19", evidence_start=0, evidence_end=20),
+    assessment("w0_19", evidence_start=True),
+    assessment("w0_19", evidence_start=None, evidence_end=1),
+    assessment("w0_19", evidence_start=None, evidence_end=None),
+    assessment("w0_19", decision="unsuitable", score=None, evidence_start=None, evidence_end=None),
+]
+FIXED_REASONS = {
+    "Invalid, duplicate, or unknown model assessment",
+    "Invalid model score",
+    "Only suitable candidates may have a score",
+    "Model evidence is required for this decision",
+    "Model evidence is outside the candidate",
+}
+
+
+@pytest.mark.parametrize("bad", INVALID)
 def test_invalid_assessment_is_rejected(bad: RankingAssessment) -> None:
     source = words()
     candidates = build_ranking_candidates(source, 100_000, (BoundaryProposal(0, 19),))
@@ -170,6 +176,95 @@ def test_duplicate_assessment_is_rejected_not_silently_overwritten() -> None:
     entry = assessment("w0_19")
     with pytest.raises(RankingError, match="duplicate"):
         validate_rankings(source, 100_000, candidates, (entry, entry))
+
+
+@pytest.mark.parametrize("bad", INVALID)
+def test_screening_drops_an_invalid_assessment_and_keeps_the_valid_one(
+    bad: RankingAssessment,
+) -> None:
+    source = words()
+    candidates = build_ranking_candidates(
+        source, 100_000, (BoundaryProposal(0, 19), BoundaryProposal(20, 39))
+    )
+    good = assessment("w20_39", evidence_start=20, evidence_end=21)
+    screened = screen_assessments(source, 100_000, candidates, (bad, good))
+    assert screened.accepted == (good,)
+    assert len(screened.discarded) == 1
+    assert screened.discarded[0] in FIXED_REASONS
+    result = validate_rankings(source, 100_000, candidates, screened.accepted)
+    assert [item.candidate.candidate_id for item in result.short] == ["w20_39"]
+    assert [item.candidate_id for item in result.missing] == ["w0_19"]
+    assert not result.responses_complete
+
+
+def test_screening_names_the_rule_that_was_broken() -> None:
+    source = words()
+    candidates = build_ranking_candidates(source, 100_000, (BoundaryProposal(0, 19),))
+    reasons = {
+        screen_assessments(source, 100_000, candidates, (bad,)).discarded[0] for bad in INVALID
+    }
+    assert reasons == FIXED_REASONS
+
+
+def test_screening_leaves_a_valid_response_as_it_was() -> None:
+    source = words()
+    candidates = build_ranking_candidates(
+        source, 100_000, (BoundaryProposal(0, 19), BoundaryProposal(20, 39))
+    )
+    response = (
+        assessment("w20_39", evidence_start=20, evidence_end=21),
+        assessment(
+            "w0_19", decision="uncertain", score=None, evidence_start=None, evidence_end=None
+        ),
+    )
+    screened = screen_assessments(source, 100_000, candidates, response)
+    assert screened.accepted == response
+    assert screened.discarded == ()
+    assert screen_assessments(source, 100_000, candidates, ()).accepted == ()
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        assessment("w0_19", score=10),
+        assessment("w0_19", evidence_start=None, evidence_end=None),
+    ],
+)
+def test_screening_keeps_no_assessment_for_a_candidate_named_twice(
+    second: RankingAssessment,
+) -> None:
+    source = words()
+    candidates = build_ranking_candidates(
+        source, 100_000, (BoundaryProposal(0, 19), BoundaryProposal(20, 39))
+    )
+    good = assessment("w20_39", evidence_start=20, evidence_end=21)
+    for response in (
+        (assessment("w0_19", score=90), second, good),
+        (second, good, assessment("w0_19")),
+    ):
+        screened = screen_assessments(source, 100_000, candidates, response)
+        assert screened.accepted == (good,)
+        assert len(screened.discarded) == 2
+        assert set(screened.discarded) <= FIXED_REASONS
+
+
+def test_screening_does_not_echo_untrusted_text() -> None:
+    source = words()
+    candidates = build_ranking_candidates(source, 100_000, (BoundaryProposal(0, 19),))
+    secret = "private-transcript-or-fake-key"
+    response = (assessment(secret, reason=secret), assessment("w0_19", reason=secret, score=500))
+    screened = screen_assessments(source, 100_000, candidates, response)
+    assert screened.accepted == ()
+    assert len(screened.discarded) == 2
+    assert secret not in " ".join(screened.discarded)
+
+
+def test_screening_rejects_candidates_that_do_not_match_the_source() -> None:
+    source = words()
+    candidate = build_ranking_candidates(source, 100_000, (BoundaryProposal(0, 19),))[0]
+    forged = replace(candidate, candidate=replace(candidate.candidate, end_ms=19_999))
+    with pytest.raises(RankingError, match="source"):
+        screen_assessments(source, 100_000, (forged,), (assessment("w0_19"),))
 
 
 def test_candidate_identity_timing_and_words_must_match_the_source() -> None:

@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from clipforge.candidates_cli import _TranscriptData
 from clipforge.merge_candidates_cli import _shared, _UsageData
@@ -71,6 +71,9 @@ class _BatchData(BaseModel):
     error: str | None = None
     detail: str | None = None
     retry_after_seconds: float | None = None
+    # Files written before invalid assessments were discarded do not have these fields.
+    discarded_assessments: int = Field(default=0, ge=0)
+    discard_reasons: list[str] = []
 
 
 class _RankingFileData(BaseModel):
@@ -100,6 +103,8 @@ def _saved_ranking(data: _RankingFileData) -> SavedRanking:
                 error=batch.error,
                 detail=batch.detail,
                 retry_after_seconds=batch.retry_after_seconds,
+                discarded_assessments=batch.discarded_assessments,
+                discard_reasons=tuple(batch.discard_reasons),
             )
             for batch in data.batches
         ),
@@ -176,7 +181,15 @@ def main() -> int:
             )
         else:
             reports.append(
-                _assessed_report(report.index, ids, result, report.usage, report.rate_limit_waits)
+                _assessed_report(
+                    report.index,
+                    ids,
+                    result,
+                    report.usage,
+                    report.rate_limit_waits,
+                    report.discarded_assessments,
+                    report.discard_reasons,
+                )
             )
     ranking = merged.ranking
     ranked_batches = sum(kept.result is not None for kept in merged.batches)

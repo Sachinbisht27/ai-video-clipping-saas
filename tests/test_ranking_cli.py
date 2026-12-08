@@ -19,7 +19,12 @@ from clipforge.services.groq_ranking import (
     GroqRankingResult,
 )
 from clipforge.services.openai_boundaries import ModelUsage
-from clipforge.services.ranking import RankingAssessment, RankingError, build_ranking_candidates
+from clipforge.services.ranking import (
+    RankingAssessment,
+    RankingError,
+    ScreenedAssessments,
+    build_ranking_candidates,
+)
 from clipforge.services.semantic_candidates import BoundaryProposal
 from clipforge.services.transcription import TranscriptWord
 
@@ -475,7 +480,7 @@ def test_failure_after_a_wait_is_not_reported_as_a_rate_limit(
     _, _, _, output = inputs
     calls: list[int] = []
 
-    class LimitedThenInvalid:
+    class LimitedThenFailed:
         def __init__(self, api_key: str) -> None:
             pass
 
@@ -483,19 +488,18 @@ def test_failure_after_a_wait_is_not_reported_as_a_rate_limit(
             calls.append(1)
             if len(calls) == 1:
                 raise GroqRankingRateLimitError(2.0)
-            first = score(candidates[0])
-            return GroqRankingResult((first, first), None)
+            raise GroqRankingError("Model could not return structured rankings")
 
-    monkeypatch.setattr(cli, "GroqRanker", LimitedThenInvalid)
+    monkeypatch.setattr(cli, "GroqRanker", LimitedThenFailed)
     assert cli.main() == 2
     assert calls == [1, 1]
     assert sleeps == [2.0]
     report = json.loads(output.read_text())["batches"][0]
-    assert report["error"] == "invalid assessment"
+    assert report["error"] == "provider could not return structured rankings"
     assert report["rate_limit_waits"] == 1
     assert "retry_after_seconds" not in report
     err = capsys.readouterr().err
-    assert "Batch 0 failed: invalid assessment" in err
+    assert "Batch 0 failed: provider could not return structured rankings" in err
     assert "asked to wait" not in err
     assert "--start-batch" not in err
 
@@ -573,8 +577,96 @@ def test_real_groq_client_rate_limit_reaches_the_retry_loop(
     assert "fixture-secret" not in output.read_text()
 
 
+NO_EVIDENCE = "Model evidence is required for this decision"
+UNUSABLE = "Invalid, duplicate, or unknown model assessment"
+
+
+def without_evidence(candidate: Any) -> RankingAssessment:
+    """A decision that needs evidence and cites none, as the provider has returned."""
+    return RankingAssessment(candidate.candidate_id, "suitable", 80, "A clear point", None, None)
+
+
+def test_invalid_assessment_costs_its_own_candidate_and_the_run_continues(
+    inputs: tuple[Path, Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    transcript, audio, candidates, output = inputs
+    argv = ["rank", str(transcript), str(audio), str(candidates), str(output)]
+    monkeypatch.setattr(sys, "argv", [*argv, "--batch-size", "1", "--max-batches", "2"])
+
+    def answer(batch: Any) -> tuple[RankingAssessment, ...]:
+        if batch[0].candidate_id == "w0_1":
+            return (without_evidence(batch[0]),)
+        return (score(batch[0]),)
+
+    calls = fake_ranker(monkeypatch, assessments=answer)
+    assert cli.main() == 2
+    assert calls == [["w0_1"], ["w2_3"]]
+    result = json.loads(output.read_text())
+    first, second = result["batches"]
+    assert (first["status"], first["missing_ids"]) == ("partial", ["w0_1"])
+    assert (first["discarded_assessments"], first["discard_reasons"]) == (1, [NO_EVIDENCE])
+    assert first["usage"]["input_tokens"] == 100
+    assert "error" not in first
+    assert (second["status"], second["missing_ids"]) == ("processed", [])
+    assert (second["discarded_assessments"], second["discard_reasons"]) == (0, [])
+    assert not result["ranking"]["short"]
+    assert [x["candidate"]["candidate_id"] for x in result["ranking"]["long"]] == ["w2_3"]
+    assert [x["candidate_id"] for x in result["ranking"]["missing"]] == ["w0_1"]
+    captured = capsys.readouterr()
+    assert "Ranked 1 of 2 candidates" in captured.out
+    assert "Invalid assessments discarded: 1; valid ones were kept" in captured.err
+    assert "Some candidates have not been assessed" in captured.err
+    assert "failed" not in captured.err
+
+
+def test_valid_assessments_in_the_same_batch_are_kept(
+    inputs: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, _, output = inputs
+    fake_ranker(
+        monkeypatch,
+        assessments=lambda batch: (without_evidence(batch[0]), score(batch[1], 60)),
+    )
+    assert cli.main() == 2
+    result = json.loads(output.read_text())
+    report = result["batches"][0]
+    assert (report["status"], report["missing_ids"]) == ("partial", ["w0_1"])
+    assert (report["short_order"], report["long_order"]) == ([], ["w2_3"])
+    assert (report["discarded_assessments"], report["discard_reasons"]) == (1, [NO_EVIDENCE])
+    assert result["score_scope"] == "single_batch"
+    assert result["ranking"]["long"][0]["assessment"]["score"] == 60
+    assert result["ranking"]["responses_complete"] is False
+
+
+def test_extra_assessment_is_discarded_and_a_fully_assessed_batch_still_succeeds(
+    inputs: tuple[Path, Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, _, _, output = inputs
+    secret = "fixture-secret private-transcript"
+    invented = RankingAssessment(secret, "suitable", 95, secret, 0, 0)
+    fake_ranker(
+        monkeypatch,
+        assessments=lambda batch: (score(batch[0]), invented, score(batch[1])),
+    )
+    assert cli.main() == 0
+    result = json.loads(output.read_text())
+    report = result["batches"][0]
+    assert (report["status"], report["missing_ids"]) == ("processed", [])
+    assert (report["discarded_assessments"], report["discard_reasons"]) == (1, [UNUSABLE])
+    assert result["ranking"]["responses_complete"] is True
+    captured = capsys.readouterr()
+    assert "Invalid assessments discarded: 1; valid ones were kept" in captured.err
+    assert "have not been assessed" not in captured.err
+    assert secret not in captured.out + captured.err
+    assert secret not in output.read_text()
+
+
 @pytest.mark.parametrize("kind", ["unknown", "duplicate", "evidence"])
-def test_untrusted_assessments_fail_without_promoting_or_leaking(
+def test_untrusted_assessments_are_discarded_without_promoting_or_leaking(
     inputs: tuple[Path, Path, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -594,17 +686,43 @@ def test_untrusted_assessments_fail_without_promoting_or_leaking(
     fake_ranker(monkeypatch, assessments=invalid)
     assert cli.main() == 2
     result = json.loads(output.read_text())
-    assert result["batches"][0]["error"] == "invalid assessment"
-    assert result["batches"][0]["detail"] == (
-        "Model evidence is outside the candidate"
-        if kind == "evidence"
-        else "Invalid, duplicate, or unknown model assessment"
-    )
+    report = result["batches"][0]
+    assert (report["status"], report["missing_ids"]) == ("partial", ["w0_1", "w2_3"])
+    assert report["discarded_assessments"] == (2 if kind == "duplicate" else 1)
+    assert report["discard_reasons"] == [
+        "Model evidence is outside the candidate" if kind == "evidence" else UNUSABLE
+    ]
+    assert result["score_scope"] is None
     assert not result["ranking"]["short"]
     assert not result["ranking"]["long"]
+    assert len(result["ranking"]["missing"]) == 2
     captured = capsys.readouterr()
+    assert "Ranked 0 of 2 candidates" in captured.out
     assert secret not in captured.out + captured.err
     assert secret not in output.read_text()
+
+
+def test_discard_reason_outside_the_fixed_list_is_never_written(
+    inputs: tuple[Path, Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, _, _, output = inputs
+    fake_ranker(monkeypatch)
+    sensitive = "fixture-secret private-transcript"
+    monkeypatch.setattr(
+        cli,
+        "screen_assessments",
+        lambda words, duration, candidates, assessments: ScreenedAssessments(
+            tuple(assessments[1:]), (sensitive,)
+        ),
+    )
+    assert cli.main() == 2
+    report = json.loads(output.read_text())["batches"][0]
+    assert report["discard_reasons"] == ["Assessment validation failed"]
+    captured = capsys.readouterr()
+    assert sensitive not in captured.out + captured.err
+    assert sensitive not in output.read_text()
 
 
 def test_unknown_ranking_validation_error_never_leaks_its_message(
@@ -813,7 +931,7 @@ def test_boundary_variants_include_all_input_candidates_without_changing_ranking
         assert result["ranking"]["short"][0]["candidate"]["candidate_id"] == "w0_1"
         assert [item["candidate_id"] for item in result["ranking"]["missing"]] == ["w0_2"]
     else:
-        assert result["batches"][0]["detail"] == "Invalid, duplicate, or unknown model assessment"
+        assert result["batches"][0]["discard_reasons"] == [UNUSABLE]
         assert [item["candidate_id"] for item in result["ranking"]["missing"]] == ["w0_1", "w0_2"]
 
 

@@ -28,6 +28,7 @@ from clipforge.services.ranking import (
     RankingError,
     RankingResult,
     build_ranking_candidates,
+    screen_assessments,
     validate_rankings,
 )
 from clipforge.services.ranking_variants import group_boundary_variants
@@ -35,6 +36,7 @@ from clipforge.services.rate_limits import rate_limit_delay
 from clipforge.services.semantic_candidates import BoundaryProposal
 from clipforge.services.transcription import InvalidAudioError, TranscriptWord, _wav_duration
 
+# The only reasons written for a discarded assessment; none repeats model output.
 _ASSESSMENT_ERROR_DETAILS = frozenset(
     {
         "Invalid, duplicate, or unknown model assessment",
@@ -116,7 +118,14 @@ def _assessed_report(
     check: RankingResult,
     usage: ModelUsage | None,
     waits: int,
+    discarded: int = 0,
+    discard_reasons: Sequence[str] = (),
 ) -> dict[str, object]:
+    """Describe an answered batch, with how many assessments were dropped and why."""
+    reasons = {
+        reason if reason in _ASSESSMENT_ERROR_DETAILS else "Assessment validation failed"
+        for reason in discard_reasons
+    }
     return {
         "index": index,
         "candidate_ids": candidate_ids,
@@ -124,6 +133,8 @@ def _assessed_report(
         "short_order": [item.candidate.candidate_id for item in check.short],
         "long_order": [item.candidate.candidate_id for item in check.long],
         "missing_ids": [candidate.candidate_id for candidate in check.missing],
+        "discarded_assessments": discarded,
+        "discard_reasons": sorted(reasons),
         "usage": None if usage is None else asdict(usage),
         "rate_limit_waits": waits,
     }
@@ -222,6 +233,7 @@ def main() -> int:
 
     assessments: list[RankingAssessment] = []
     reports: list[dict[str, object]] = []
+    discarded_total = 0
     failed_batch: tuple[int, str, float | None] | None = None
     if candidates:
         try:
@@ -245,7 +257,9 @@ def main() -> int:
                 hint: float | None = None
                 try:
                     response = ranker.rank(words, batch)
-                    check = validate_rankings(words, duration_ms, batch, response.assessments)
+                    # One unusable assessment costs its own candidate, not the batch.
+                    screened = screen_assessments(words, duration_ms, batch, response.assessments)
+                    check = validate_rankings(words, duration_ms, batch, screened.accepted)
                 except GroqRankingRateLimitError as exc:
                     hint = exc.retry_after_seconds
                     delay = rate_limit_delay(hint, waits)
@@ -256,20 +270,28 @@ def main() -> int:
                     reason = _RATE_LIMIT_REASON
                 except GroqRankingError as exc:
                     reason = _PROVIDER_FAILURES.get(str(exc), "provider request or response failed")
-                except RankingError as exc:
+                except RankingError:
+                    # Screening leaves nothing for this check to reject, so this is unexpected.
                     reason = "invalid assessment"
-                    detail = (
-                        str(exc)
-                        if str(exc) in _ASSESSMENT_ERROR_DETAILS
-                        else "Assessment validation failed"
-                    )
+                    detail = "Assessment validation failed"
                 break
             if reason is not None:
                 reports.append(_failed_report(index, candidate_ids, reason, detail, hint, waits))
                 failed_batch = (index, reason, hint)
                 break
-            assessments.extend(response.assessments)
-            reports.append(_assessed_report(index, candidate_ids, check, response.usage, waits))
+            assessments.extend(screened.accepted)
+            discarded_total += len(screened.discarded)
+            reports.append(
+                _assessed_report(
+                    index,
+                    candidate_ids,
+                    check,
+                    response.usage,
+                    waits,
+                    len(screened.discarded),
+                    screened.discarded,
+                )
+            )
     ranking = validate_rankings(words, duration_ms, candidates, assessments)
     multiple_batches = sum(report["status"] != "failed" for report in reports) > 1
     ranking_data = _ranking_data(ranking, candidates, multiple_batches)
@@ -301,6 +323,11 @@ def main() -> int:
         print("Error: could not create the ranking file", file=sys.stderr)
         return 1
     print(f"Ranked {len(assessments)} of {len(candidates)} candidates in {args.output}")
+    if discarded_total:
+        print(
+            f"Invalid assessments discarded: {discarded_total}; valid ones were kept",
+            file=sys.stderr,
+        )
     if failed_batch is not None:
         failed_index, failed_reason, wait_hint = failed_batch
         message = f"Batch {failed_index} failed: {failed_reason}"

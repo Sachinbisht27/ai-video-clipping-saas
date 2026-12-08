@@ -46,6 +46,8 @@ class SavedBatch:
     error: str | None = None
     detail: str | None = None
     retry_after_seconds: float | None = None
+    discarded_assessments: int = 0
+    discard_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

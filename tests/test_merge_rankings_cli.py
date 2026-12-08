@@ -54,8 +54,12 @@ def _ranker(
     scores: Mapping[str, int] | None = None,
     skip: Collection[str] = (),
     rate_limited: Collection[str] = (),
+    no_evidence: Collection[str] = (),
 ) -> None:
-    """Rank every candidate, except those skipped or in a rate-limited batch."""
+    """Rank every candidate, except those skipped or in a rate-limited batch.
+
+    A candidate in ``no_evidence`` gets a decision that cites nothing, which is invalid.
+    """
 
     class FakeRanker:
         def __init__(self, api_key: str) -> None:
@@ -71,8 +75,16 @@ def _ranker(
                         decision="suitable",
                         score=(scores or {}).get(candidate.candidate_id, 70),
                         reason=PRIVATE_REASON,
-                        evidence_start_word_index=candidate.candidate.start_word_index,
-                        evidence_end_word_index=candidate.candidate.start_word_index,
+                        evidence_start_word_index=(
+                            None
+                            if candidate.candidate_id in no_evidence
+                            else candidate.candidate.start_word_index
+                        ),
+                        evidence_end_word_index=(
+                            None
+                            if candidate.candidate_id in no_evidence
+                            else candidate.candidate.start_word_index
+                        ),
                     )
                     for candidate in candidates
                     if candidate.candidate_id not in skip
@@ -275,6 +287,82 @@ def test_partial_batch_is_reported_then_replaced_by_a_complete_one(
     # Both of batch 0's scores come from the complete call; the partial one is dropped.
     assert (scores["w0_0"], scores["w1_1"]) == (33, 44)
     assert "batches ranked more than once: 1" in capsys.readouterr().out
+
+
+def test_discarded_assessment_is_carried_into_the_merge_then_replaced_by_a_retry(
+    job: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ranker(monkeypatch, no_evidence={"w1_1"})
+    assert _rank(job, monkeypatch, "first.json", "--max-batches", "3") == 2
+    first = json.loads((job / "first.json").read_text())
+    assert [batch["status"] for batch in first["batches"]] == ["partial", "processed", "processed"]
+    capsys.readouterr()
+    assert _merge(job, monkeypatch, "gap.json", "first.json") == 2
+    gap = json.loads((job / "gap.json").read_text())
+    report = gap["batches"][0]
+    assert (report["status"], report["missing_ids"]) == ("partial", ["w1_1"])
+    assert (report["discarded_assessments"], report["discard_reasons"]) == (
+        1,
+        ["Model evidence is required for this decision"],
+    )
+    assert [batch["discarded_assessments"] for batch in gap["batches"][1:]] == [0, 0]
+    assert gap["remaining_batches"] == []
+    assert "Batches with missing assessments: 0" in capsys.readouterr().err
+
+    _ranker(monkeypatch)
+    assert _rank(job, monkeypatch, "again.json") == 2
+    assert _merge(job, monkeypatch, "merged.json", "first.json", "again.json") == 0
+    merged = json.loads((job / "merged.json").read_text())
+    report = merged["batches"][0]
+    assert (report["status"], report["missing_ids"]) == ("processed", [])
+    assert (report["discarded_assessments"], report["discard_reasons"]) == (0, [])
+    assert merged["ranking"]["responses_complete"] is True
+
+
+def test_file_written_before_discards_were_recorded_still_merges(
+    job: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _rank(job, monkeypatch, "new.json", "--max-batches", "3") == 0
+    data = json.loads((job / "new.json").read_text())
+    for report in data["batches"]:
+        del report["discarded_assessments"]
+        del report["discard_reasons"]
+    (job / "old.json").write_text(json.dumps(data))
+    assert _merge(job, monkeypatch, "merged.json", "old.json") == 0
+    merged = json.loads((job / "merged.json").read_text())
+    assert [batch["discarded_assessments"] for batch in merged["batches"]] == [0, 0, 0]
+    assert [batch["discard_reasons"] for batch in merged["batches"]] == [[], [], []]
+
+
+def test_discard_reason_edited_in_a_file_is_not_repeated(
+    job: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ranker(monkeypatch, no_evidence={"w1_1"})
+    assert _rank(job, monkeypatch, "first.json") == 2
+    data = json.loads((job / "first.json").read_text())
+    data["batches"][0]["discard_reasons"] = [PRIVATE_REASON]
+    (job / "edited.json").write_text(json.dumps(data))
+    capsys.readouterr()
+    assert _merge(job, monkeypatch, "merged.json", "edited.json") == 2
+    merged = json.loads((job / "merged.json").read_text())
+    assert merged["batches"][0]["discard_reasons"] == ["Assessment validation failed"]
+    # The reason of the one accepted assessment is kept; the edited text is not.
+    assert (job / "merged.json").read_text().count(PRIVATE_REASON) == 1
+    captured = capsys.readouterr()
+    assert PRIVATE_REASON not in captured.out + captured.err
+
+
+def test_negative_discard_count_is_not_a_ranking_file(
+    job: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _rank(job, monkeypatch, "first.json") == 2
+    data = json.loads((job / "first.json").read_text())
+    data["batches"][0]["discarded_assessments"] = -1
+    (job / "edited.json").write_text(json.dumps(data))
+    capsys.readouterr()
+    assert _merge(job, monkeypatch, "merged.json", "edited.json") == 1
+    assert not (job / "merged.json").exists()
+    assert "Error: edited.json is not a readable ranking file" in capsys.readouterr().err
 
 
 def test_file_written_before_retry_fields_existed_still_merges(
