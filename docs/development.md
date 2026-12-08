@@ -221,7 +221,7 @@ The command reports the original and preview end times and whether the source en
 | `GROQ_API_KEY` | Required for clip suggestions in the local workflow and for ranking. |
 | `OPENAI_API_KEY` | Only for the OpenAI option of the boundary experiment. |
 
-The commands read the keys from `.env` in the folder you run them from, or from the environment.
+The commands read the keys from `.env` in the folder you run them from, or from the environment. When a provider rejects a key, the command says so and names the setting to check.
 
 PostgreSQL uses the configured credentials when it first initializes its volume. Changing `.env` afterward does not update an existing database. The application does not use the database yet.
 

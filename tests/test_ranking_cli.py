@@ -840,6 +840,12 @@ def test_batch_local_order_does_not_claim_global_score_order(
             "Candidates are too large for one ranking request",
             "candidates exceed the request size limit",
         ),
+        ("Model provider rejected the request (HTTP 401)", "provider rejected the API key"),
+        (
+            "Model provider rejected the request (HTTP 403)",
+            "provider denied access for this API key",
+        ),
+        ("Model provider rejected the request (HTTP 500)", "provider request or response failed"),
         ("fixture-secret private-transcript", "provider request or response failed"),
     ],
 )
@@ -876,6 +882,8 @@ def test_provider_batch_errors_are_specific_static_and_safe(
     assert report["rate_limit_waits"] == 0
     captured = capsys.readouterr()
     assert f"Batch 0 failed: {safe_reason}" in captured.err
+    # Only a rejected or denied key points at the setting that holds it.
+    assert ("; check GROQ_API_KEY" in captured.err) is safe_reason.endswith("API key")
     assert "--start-batch" not in captured.err
     assert "fixture-secret" not in captured.out + captured.err
     assert "private-transcript" not in captured.out + captured.err

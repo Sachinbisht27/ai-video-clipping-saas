@@ -16,6 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 from clipforge.candidates_cli import _TranscriptData
 from clipforge.services.groq_boundaries import GroqBoundaryError, GroqBoundaryProposer
 from clipforge.services.openai_boundaries import OpenAIBoundaryError, OpenAIBoundaryProposer
+from clipforge.services.provider_errors import KEY_FAILURES, key_hint
 from clipforge.services.semantic_candidates import SemanticCandidateError, validate_proposals
 from clipforge.services.semantic_windowed import StartWindowError, WindowedResult, analyze_windows
 from clipforge.services.transcript_windows import TranscriptWindowError
@@ -180,6 +181,9 @@ def main() -> int:
                 message = "provider rate limit reached; check your account quota"
             elif str(exc) == "Model could not return structured boundaries":
                 message = "provider could not return structured boundaries; try a shorter excerpt"
+            elif str(exc) in KEY_FAILURES:
+                setting = "OPENAI_API_KEY" if args.provider == "openai" else "GROQ_API_KEY"
+                message = f"{KEY_FAILURES[str(exc)]}; check {setting}"
             else:
                 message = "the boundary provider could not produce valid proposals"
             print(f"Error: {message}", file=sys.stderr)
@@ -253,6 +257,7 @@ def main() -> int:
         last = windowed_result.windows[-1] if windowed_result.windows else None
         if last is not None and last.status == "failed":
             detail = f"Window {next_index} failed: {last.error}"
+            detail += key_hint(last.error, "GROQ_API_KEY")
             if last.retry_after_seconds is not None:
                 detail += f" (provider asked to wait {last.retry_after_seconds:.0f}s)"
         else:
