@@ -19,6 +19,7 @@ This project is experimental and is not yet a complete video-clipping service.
 - Windowed suggestions and ranking wait and retry when the provider rate-limits a request.
 - A resumed run that reaches the last window exits with status 0. Invalid proposals are still counted but no longer mark a window for another attempt or change the exit status.
 - A starting window beyond the last window is an error, and the message names the last window.
+- Ranking discards an invalid assessment and keeps the rest of its batch. The candidate is reported as missing, and the batch records how many assessments were discarded and why. Before, one invalid assessment failed the whole batch and stopped the run.
 - Browser tests run on Node.js 26, set in `.nvmrc` and read by CI.
 - Clip export is faster on long sources. Its timestamp check uses every CPU core, and `--source-check` saves the result of the whole-source checks for later clips from the same video and WAV. The workflow's `export` step does this in the job's `checks/` folder.
 - CI builds the Docker image and checks that the API starts. It uses the uv version set in the `Dockerfile`.

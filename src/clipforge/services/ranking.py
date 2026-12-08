@@ -6,7 +6,8 @@ model's rationale remains untrusted and its ratings require human review.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -17,6 +18,8 @@ from clipforge.services.semantic_candidates import (
     validate_proposals,
 )
 from clipforge.services.transcription import TranscriptWord
+
+_UNUSABLE = "Invalid, duplicate, or unknown model assessment"
 
 
 class RankingError(ValueError):
@@ -53,6 +56,18 @@ class AssessedCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class ScreenedAssessments:
+    """A model response split into the assessments that can be used and the rest.
+
+    ``discarded`` holds one fixed reason for each assessment that was dropped.
+    It never repeats model output.
+    """
+
+    accepted: tuple[RankingAssessment, ...]
+    discarded: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class RankingResult:
     """Separate ratings and retain abstentions and candidates missing a response.
 
@@ -86,18 +101,10 @@ def build_ranking_candidates(
     )
 
 
-def validate_rankings(
-    words: Sequence[TranscriptWord],
-    duration_ms: int,
-    candidates: Sequence[RankingCandidate],
-    assessments: Sequence[RankingAssessment],
-) -> RankingResult:
-    """Verify IDs, source data, decisions, and citations before ordering results.
-
-    A missing response or an explicit uncertain assessment is retained and never
-    promoted to a score. A malformed, duplicate, or unknown ID rejects the model
-    response; error messages do not include transcript text or model output.
-    """
+def _source_candidates(
+    words: Sequence[TranscriptWord], duration_ms: int, candidates: Sequence[RankingCandidate]
+) -> tuple[RankingCandidate, ...]:
+    """Rebuild the candidates from the transcript and reject any that differ."""
     supplied = tuple(candidates)
     if any(
         not isinstance(item, RankingCandidate) or not isinstance(item.candidate, SemanticCandidate)
@@ -119,44 +126,110 @@ def validate_rankings(
             or actual_clip.words != source_clip.words
         ):
             raise RankingError("Ranking candidate does not match source transcript")
+    return canonical
 
+
+def _names_candidate(assessment: object, by_id: Mapping[str, RankingCandidate]) -> bool:
+    return (
+        isinstance(assessment, RankingAssessment)
+        and isinstance(assessment.candidate_id, str)
+        and assessment.candidate_id in by_id
+    )
+
+
+def _assessment_fault(
+    assessment: RankingAssessment, by_id: Mapping[str, RankingCandidate]
+) -> str | None:
+    """Return why one assessment cannot be used, or None.
+
+    The reason is fixed text. A candidate assessed twice is the caller's check.
+    """
+    if (
+        not _names_candidate(assessment, by_id)
+        or not isinstance(assessment.decision, str)
+        or assessment.decision not in {"suitable", "unsuitable", "uncertain"}
+        or not isinstance(assessment.reason, str)
+        or not assessment.reason.strip()
+        or len(assessment.reason) > 500
+    ):
+        return _UNUSABLE
+    if assessment.decision == "suitable":
+        if type(assessment.score) is not int or not 0 <= assessment.score <= 100:
+            return "Invalid model score"
+    elif assessment.score is not None:
+        return "Only suitable candidates may have a score"
+    evidence_start = assessment.evidence_start_word_index
+    evidence_end = assessment.evidence_end_word_index
+    if evidence_start is None and evidence_end is None:
+        if assessment.decision != "uncertain":
+            return "Model evidence is required for this decision"
+        return None
+    clip = by_id[assessment.candidate_id].candidate
+    if (
+        type(evidence_start) is not int
+        or type(evidence_end) is not int
+        or not clip.start_word_index <= evidence_start <= evidence_end <= clip.end_word_index
+    ):
+        return "Model evidence is outside the candidate"
+    return None
+
+
+def screen_assessments(
+    words: Sequence[TranscriptWord],
+    duration_ms: int,
+    candidates: Sequence[RankingCandidate],
+    assessments: Sequence[RankingAssessment],
+) -> ScreenedAssessments:
+    """Drop each assessment that breaks a rule so the rest of a response can be used.
+
+    Use this on a model response before ``validate_rankings``, which rejects the
+    whole set instead. An assessment is dropped when it is malformed, names no
+    supplied candidate, or breaks the score or evidence rules. When a response
+    names one candidate more than once, every assessment for it is dropped,
+    because none can be preferred. A candidate left without an assessment is
+    then reported as missing.
+    """
+    by_id = {
+        candidate.candidate_id: candidate
+        for candidate in _source_candidates(words, duration_ms, candidates)
+    }
+    named = Counter(item.candidate_id for item in assessments if _names_candidate(item, by_id))
+    accepted: list[RankingAssessment] = []
+    discarded: list[str] = []
+    for assessment in assessments:
+        fault = _assessment_fault(assessment, by_id)
+        if fault is None and named[assessment.candidate_id] > 1:
+            fault = _UNUSABLE
+        if fault is None:
+            accepted.append(assessment)
+        else:
+            discarded.append(fault)
+    return ScreenedAssessments(tuple(accepted), tuple(discarded))
+
+
+def validate_rankings(
+    words: Sequence[TranscriptWord],
+    duration_ms: int,
+    candidates: Sequence[RankingCandidate],
+    assessments: Sequence[RankingAssessment],
+) -> RankingResult:
+    """Verify IDs, source data, decisions, and citations before ordering results.
+
+    A missing response or an explicit uncertain assessment is retained and never
+    promoted to a score. A malformed, duplicate, or unknown ID rejects the whole
+    set; error messages do not include transcript text or model output. To keep
+    the usable part of a model response, pass it through ``screen_assessments``
+    first.
+    """
+    canonical = _source_candidates(words, duration_ms, candidates)
     by_id = {candidate.candidate_id: candidate for candidate in canonical}
     by_assessment: dict[str, RankingAssessment] = {}
     for assessment in assessments:
-        if (
-            not isinstance(assessment, RankingAssessment)
-            or not isinstance(assessment.candidate_id, str)
-            or assessment.candidate_id not in by_id
-            or assessment.candidate_id in by_assessment
-            or not isinstance(assessment.decision, str)
-            or assessment.decision not in {"suitable", "unsuitable", "uncertain"}
-            or not isinstance(assessment.reason, str)
-            or not assessment.reason.strip()
-            or len(assessment.reason) > 500
-        ):
-            raise RankingError("Invalid, duplicate, or unknown model assessment")
-        if assessment.decision == "suitable":
-            if type(assessment.score) is not int or not 0 <= assessment.score <= 100:
-                raise RankingError("Invalid model score")
-        elif assessment.score is not None:
-            raise RankingError("Only suitable candidates may have a score")
-        evidence_start = assessment.evidence_start_word_index
-        evidence_end = assessment.evidence_end_word_index
-        no_evidence = evidence_start is None and evidence_end is None
-        if no_evidence:
-            if assessment.decision != "uncertain":
-                raise RankingError("Model evidence is required for this decision")
-        else:
-            clip = by_id[assessment.candidate_id].candidate
-            if (
-                type(evidence_start) is not int
-                or type(evidence_end) is not int
-                or not clip.start_word_index
-                <= evidence_start
-                <= evidence_end
-                <= clip.end_word_index
-            ):
-                raise RankingError("Model evidence is outside the candidate")
+        fault = _assessment_fault(assessment, by_id)
+        if fault is None and assessment.candidate_id in by_assessment:
+            fault = _UNUSABLE
+        if fault is not None:
+            raise RankingError(fault)
         by_assessment[assessment.candidate_id] = assessment
 
     short: list[AssessedCandidate] = []
