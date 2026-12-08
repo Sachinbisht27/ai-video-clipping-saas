@@ -65,6 +65,8 @@ uv run python -m clipforge.workflow_cli merge-rankings outputs/my-job outputs/my
 
 This runs locally and names the batches still to rank. It merges every run saved for the job; to merge only some, list them after the output. Save the merged file in `rankings/` or outside the job directory, because the candidate merge reads every JSON file directly in the job directory. Scores from different batches are not comparable, so the merged file is not a leaderboard.
 
+As a guide to quota, one run on Groq's free plan in December 2026 used the transcript of a 43-minute recording. Suggestions for its 14 windows took about 6 minutes and 54,000 tokens. Ranking the 33 candidates in nine batches took about 3 minutes and 28,000 tokens. The plan then allowed 8,000 tokens a minute and 200,000 a day for `openai/gpt-oss-120b`, the model these steps use. Both steps waited at the per-minute limit and finished without a restart. Usage varies with the transcript and limits change, so check [Groq's rate limits](https://console.groq.com/docs/rate-limits) for your account.
+
 Other failures also leave completed files in place; use a new job directory for a fresh run.
 
 Suggestions may be empty, incomplete, or have incorrect speaker labels. Listen to the opening and ending—including any reactions or laughter—before choosing a range. The workflow does not automatically select or trim clips.
