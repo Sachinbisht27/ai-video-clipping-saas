@@ -11,6 +11,7 @@ This project is experimental and is not yet a complete video-clipping service.
 - Local tools for transcript-based candidates, speaker-label corrections, ranking experiments and reviewing clip endings.
 - Playwright browser tests, a Bruno health request and development guides.
 - A merge command that combines candidate files from separate runs and removes repeated ranges.
+- A merge command that combines ranking files from separate runs and lists the batches still to rank. Scores from different batches stay separate.
 
 ### Changed
 
