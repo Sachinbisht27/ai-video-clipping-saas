@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 from array import array
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -496,3 +497,370 @@ def test_rejects_output_that_fails_decode_before_publication(
         export_video_clip(marker_video, marker_audio, output_dir / "result.mp4", 1250, 3250)
     assert decode_checked
     assert not list(output_dir.iterdir())
+
+
+def _count_source_checks(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Record each run of the whole-source checks without changing them."""
+    runs: list[Path] = []
+    original = video_export_service._check_source
+
+    def counted(video: Path, audio: Path) -> object:
+        runs.append(video)
+        return original(video, audio)
+
+    monkeypatch.setattr(video_export_service, "_check_source", counted)
+    return runs
+
+
+def test_saved_source_check_is_reused_for_later_clips(
+    marker_video: Path, marker_audio: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved = tmp_path / "source-check.json"
+    runs = _count_source_checks(monkeypatch)
+    first = export_video_clip(
+        marker_video, marker_audio, tmp_path / "first.mp4", 500, 1500, source_check=saved
+    )
+    assert first.source_check == "saved"
+    assert len(runs) == 1
+    assert saved.stat().st_mode & 0o777 == 0o600
+    record = json.loads(saved.read_text())
+    assert set(record["inputs"]) == {"check_version", "ffmpeg", "video_sha256", "audio_sha256"}
+    assert record["inputs"]["ffmpeg"].startswith("ffmpeg version")
+    assert Fraction(record["result"]["frame_rate"]) == 25
+    assert Fraction(record["result"]["video_end"]) == 4
+    assert Fraction(record["result"]["wav_end"]) == pytest.approx(4, abs=0.1)
+    assert [path.name for path in tmp_path.iterdir() if path.name.startswith(".")] == []
+
+    output = tmp_path / "second.mp4"
+    second = export_video_clip(marker_video, marker_audio, output, 1250, 3250, source_check=saved)
+    assert second.source_check == "reused"
+    assert len(runs) == 1
+    assert json.loads(saved.read_text()) == record
+    # The reused result exports the same range as a full check does.
+    assert 1.90 <= float(_probe(output)["format"]["duration"]) <= 2.12  # type: ignore[index]
+    before, after = _pixel(output, 0.64), _pixel(output, 0.86)
+    assert before[0] > before[2] * 2
+    assert after[2] > after[0] * 2
+    assert 400 <= _tone(output, 0.40) <= 480
+    assert 820 <= _tone(output, 0.90) <= 940
+
+
+def test_export_without_a_source_check_file_checks_every_time_and_saves_nothing(
+    marker_video: Path, marker_audio: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = _count_source_checks(monkeypatch)
+    for name in ("first.mp4", "second.mp4"):
+        result = export_video_clip(marker_video, marker_audio, tmp_path / name, 500, 1500)
+        assert result.source_check is None
+    assert len(runs) == 2
+    assert sorted(path.name for path in tmp_path.iterdir() if path.suffix == ".json") == []
+
+
+def test_changed_wav_is_checked_again_and_rejected(
+    marker_video: Path, marker_audio: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved = tmp_path / "source-check.json"
+    export_video_clip(
+        marker_video, marker_audio, tmp_path / "first.mp4", 500, 1500, source_check=saved
+    )
+    record = saved.read_text()
+    data = bytearray(marker_audio.read_bytes())
+    data[-10] ^= 0x7F
+    marker_audio.write_bytes(data)
+    runs = _count_source_checks(monkeypatch)
+    with pytest.raises(VideoExportError, match="does not match the source audio"):
+        export_video_clip(
+            marker_video, marker_audio, tmp_path / "second.mp4", 500, 1500, source_check=saved
+        )
+    assert len(runs) == 1
+    assert not (tmp_path / "second.mp4").exists()
+    assert saved.read_text() == record
+
+
+def test_saved_check_for_another_video_is_not_reused(
+    marker_video: Path, marker_audio: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other_video = tmp_path / "other.mp4"
+    _run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=64x64:r=25:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=300:sample_rate=16000:duration=3",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            str(other_video),
+        ]
+    )
+    other_audio = tmp_path / "other.wav"
+    extract_audio(other_video, other_audio)
+    saved = tmp_path / "source-check.json"
+    runs = _count_source_checks(monkeypatch)
+    pairs = ((marker_video, marker_audio), (other_video, other_audio), (marker_video, marker_audio))
+    for index, (video, audio) in enumerate(pairs):
+        result = export_video_clip(
+            video, audio, tmp_path / f"clip-{index}.mp4", 500, 1500, source_check=saved
+        )
+        assert result.source_check == "saved"
+    assert runs == [marker_video, other_video, marker_video]
+    # The other video is shorter; its saved end must not apply to the first one.
+    with pytest.raises(VideoExportError):
+        export_video_clip(
+            other_video, other_audio, tmp_path / "late.mp4", 3000, 3900, source_check=saved
+        )
+    assert not (tmp_path / "late.mp4").exists()
+
+
+def test_saved_check_from_older_checks_or_another_ffmpeg_is_not_reused(
+    marker_video: Path, marker_audio: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved = tmp_path / "source-check.json"
+    export_video_clip(
+        marker_video, marker_audio, tmp_path / "first.mp4", 500, 1500, source_check=saved
+    )
+    record = json.loads(saved.read_text())
+    runs = _count_source_checks(monkeypatch)
+    record["inputs"]["ffmpeg"] = "ffmpeg version 0.0-other"
+    saved.write_text(json.dumps(record))
+    result = export_video_clip(
+        marker_video, marker_audio, tmp_path / "second.mp4", 500, 1500, source_check=saved
+    )
+    assert result.source_check == "saved"
+    assert json.loads(saved.read_text())["inputs"]["ffmpeg"].startswith("ffmpeg version")
+    assert json.loads(saved.read_text())["inputs"]["ffmpeg"] != "ffmpeg version 0.0-other"
+
+    monkeypatch.setattr(video_export_service, "_SOURCE_CHECK_VERSION", 999)
+    result = export_video_clip(
+        marker_video, marker_audio, tmp_path / "third.mp4", 500, 1500, source_check=saved
+    )
+    assert result.source_check == "saved"
+    assert json.loads(saved.read_text())["inputs"]["check_version"] == 999
+    assert len(runs) == 2
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "not json",
+        "[]",
+        "{}",
+        '{"inputs": INPUTS}',
+        '{"inputs": INPUTS, "result": {"frame_rate": "25", "video_end": "4", "audio_end": "4"}}',
+        '{"inputs": INPUTS, "result": '
+        '{"frame_rate": 25, "video_end": 4, "audio_end": 4, "wav_end": 4}}',
+        '{"inputs": INPUTS, "result": '
+        '{"frame_rate": "25", "video_end": "4/0", "audio_end": "4", "wav_end": "4"}}',
+        '{"inputs": INPUTS, "result": '
+        '{"frame_rate": "0", "video_end": "4", "audio_end": "4", "wav_end": "4"}}',
+        '{"inputs": INPUTS, "result": '
+        '{"frame_rate": "25", "video_end": "4", "audio_end": "-4", "wav_end": "4"}}',
+    ],
+)
+def test_damaged_saved_check_is_checked_again_and_replaced(
+    marker_video: Path,
+    marker_audio: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    damage: str,
+) -> None:
+    saved = tmp_path / "source-check.json"
+    export_video_clip(
+        marker_video, marker_audio, tmp_path / "first.mp4", 500, 1500, source_check=saved
+    )
+    record = json.loads(saved.read_text())
+    saved.write_text(damage.replace("INPUTS", json.dumps(record["inputs"])))
+    runs = _count_source_checks(monkeypatch)
+    result = export_video_clip(
+        marker_video, marker_audio, tmp_path / "second.mp4", 500, 1500, source_check=saved
+    )
+    assert result.source_check == "saved"
+    assert len(runs) == 1
+    assert json.loads(saved.read_text()) == record
+
+
+def test_reused_check_still_rejects_a_range_beyond_the_source(
+    marker_video: Path, marker_audio: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved = tmp_path / "source-check.json"
+    export_video_clip(
+        marker_video, marker_audio, tmp_path / "first.mp4", 500, 1500, source_check=saved
+    )
+    runs = _count_source_checks(monkeypatch)
+    for start, end in ((0, 4001), (3990, 4000), (3000, 4300)):
+        with pytest.raises(VideoExportError):
+            export_video_clip(
+                marker_video, marker_audio, tmp_path / "late.mp4", start, end, source_check=saved
+            )
+        assert not (tmp_path / "late.mp4").exists()
+    assert runs == []
+
+
+def test_failed_source_checks_save_nothing(
+    marker_video: Path, marker_audio: Path, tmp_path: Path
+) -> None:
+    folder = tmp_path / "checks"
+    folder.mkdir()
+    data = bytearray(marker_audio.read_bytes())
+    data[-10] ^= 0x7F
+    marker_audio.write_bytes(data)
+    with pytest.raises(VideoExportError, match="does not match the source audio"):
+        export_video_clip(
+            marker_video,
+            marker_audio,
+            tmp_path / "clip.mp4",
+            500,
+            1500,
+            source_check=folder / "source.json",
+        )
+    assert list(folder.iterdir()) == []
+    assert not (tmp_path / "clip.mp4").exists()
+
+
+def test_source_check_must_be_a_file_in_an_existing_directory(
+    marker_video: Path, marker_audio: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = _count_source_checks(monkeypatch)
+    folder = tmp_path / "checks"
+    folder.mkdir()
+    for path in (folder, tmp_path / "missing" / "source.json"):
+        with pytest.raises(VideoExportError, match="Source check must be a file"):
+            export_video_clip(
+                marker_video, marker_audio, tmp_path / "clip.mp4", 500, 1500, source_check=path
+            )
+    assert runs == []
+    assert not (tmp_path / "clip.mp4").exists()
+
+
+def test_source_check_that_cannot_be_saved_stops_the_export(
+    marker_video: Path, marker_audio: Path, tmp_path: Path
+) -> None:
+    folder = tmp_path / "checks"
+    folder.mkdir()
+    folder.chmod(0o500)
+    try:
+        with pytest.raises(VideoExportError, match="Could not save the source check"):
+            export_video_clip(
+                marker_video,
+                marker_audio,
+                tmp_path / "clip.mp4",
+                500,
+                1500,
+                source_check=folder / "source.json",
+            )
+    finally:
+        folder.chmod(0o700)
+    assert list(folder.iterdir()) == []
+    assert not (tmp_path / "clip.mp4").exists()
+
+
+def test_unreadable_source_reports_the_usual_error_with_a_source_check_file(
+    marker_audio: Path, tmp_path: Path
+) -> None:
+    saved = tmp_path / "source-check.json"
+    with pytest.raises(VideoExportError, match="Could not inspect source video"):
+        export_video_clip(
+            tmp_path / "missing.mp4",
+            marker_audio,
+            tmp_path / "clip.mp4",
+            500,
+            1500,
+            source_check=saved,
+        )
+    assert not saved.exists()
+
+
+def test_changed_video_with_the_same_audio_is_checked_again(
+    marker_video: Path, marker_audio: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same audio stream, different picture: the WAV is identical, the video is not.
+    other_video = tmp_path / "other.mp4"
+    _run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=64x64:r=25:d=4",
+            "-i",
+            str(marker_video),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "copy",
+            str(other_video),
+        ]
+    )
+    other_audio = tmp_path / "other.wav"
+    extract_audio(other_video, other_audio)
+    assert other_audio.read_bytes() == marker_audio.read_bytes()
+    assert other_video.read_bytes() != marker_video.read_bytes()
+
+    saved = tmp_path / "source-check.json"
+    runs = _count_source_checks(monkeypatch)
+    for index, video in enumerate((marker_video, other_video, other_video)):
+        result = export_video_clip(
+            video, marker_audio, tmp_path / f"clip-{index}.mp4", 500, 1500, source_check=saved
+        )
+        assert result.source_check == ("reused" if index == 2 else "saved")
+    assert runs == [marker_video, other_video]
+    green = _pixel(tmp_path / "clip-2.mp4", 0.5)
+    assert green[1] > green[0] * 2 and green[1] > green[2] * 2
+
+
+def test_reused_check_still_rejects_a_range_beyond_the_audio(
+    tmp_path: Path, media_tools: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "short-audio.mp4"
+    _run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x64:r=25:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=16000:duration=2",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            str(video),
+        ]
+    )
+    audio = tmp_path / "short-audio.wav"
+    extract_audio(video, audio)
+    saved = tmp_path / "source-check.json"
+    first = export_video_clip(video, audio, tmp_path / "first.mp4", 500, 1500, source_check=saved)
+    assert first.source_check == "saved"
+    record = json.loads(saved.read_text())["result"]
+    assert Fraction(record["video_end"]) == 3
+    assert Fraction(record["audio_end"]) < Fraction(5, 2)
+    assert Fraction(record["wav_end"]) < Fraction(5, 2)
+
+    runs = _count_source_checks(monkeypatch)
+    with pytest.raises(VideoExportError, match="^Clip ends beyond the source video or audio$"):
+        export_video_clip(video, audio, tmp_path / "late.mp4", 1500, 2600, source_check=saved)
+    assert runs == []
+    assert not (tmp_path / "late.mp4").exists()

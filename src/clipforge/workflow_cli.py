@@ -18,6 +18,8 @@ from clipforge.transcribe_cli import Settings as TranscriptionSettings
 # Ranking files stay in their own folder: the candidate merge reads every JSON file
 # directly in the job directory and stops on one that is not a candidate file.
 _RANKINGS = "rankings"
+# The saved source check stays out of the top level for the same reason.
+_CHECKS = "checks"
 _RANKING_RUN = re.compile(r"run-(\d+)\.json")
 
 
@@ -241,6 +243,14 @@ def main() -> int:
         if not args.job.is_dir() or args.job.is_symlink():
             print("Error: choose an existing workflow directory", file=sys.stderr)
             return 1
+        folder = args.job / _CHECKS
+        try:
+            folder.mkdir(mode=0o700, exist_ok=True)
+            if folder.is_symlink():
+                raise NotADirectoryError
+        except OSError:
+            print(f"Error: {folder} must be a directory", file=sys.stderr)
+            return 1
         extra = ("--allow-video-tail-hold",) if args.allow_video_tail_hold else ()
         return _run(
             "clipforge.video_export_cli",
@@ -249,6 +259,8 @@ def main() -> int:
             str(args.output),
             str(args.start_ms),
             str(args.end_ms),
+            "--source-check",
+            str(folder / "source.json"),
             *extra,
         )
 

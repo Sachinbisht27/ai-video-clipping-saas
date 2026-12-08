@@ -20,6 +20,7 @@ This project is experimental and is not yet a complete video-clipping service.
 - A resumed run that reaches the last window exits with status 0. Invalid proposals are still counted but no longer mark a window for another attempt or change the exit status.
 - A starting window beyond the last window is an error.
 - Browser tests run on Node.js 26, set in `.nvmrc` and read by CI.
+- Clip export is faster on long sources. Its timestamp check uses every CPU core, and `--source-check` saves the result of the whole-source checks for later clips from the same video and WAV. The workflow's `export` step does this in the job's `checks/` folder.
 - CI builds the Docker image and checks that the API starts. It uses the uv version set in the `Dockerfile`.
 
 ### Known limitations
