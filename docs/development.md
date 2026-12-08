@@ -75,7 +75,7 @@ To export a range you have reviewed, use the original video and WAV-relative tim
 uv run python -m clipforge.workflow_cli export /path/to/video.mp4 outputs/my-job outputs/reviewed.mp4 10000 45000
 ```
 
-The output must be new. Export validates the audio against the source and may reject unsupported timelines; see [export details](#export-a-selected-clip). Review the resulting video as well. Keep the job directory private.
+The output must be new. Export validates the audio against the source and may reject unsupported timelines; see [export details](#export-a-selected-clip). The first export of a job runs these checks over the whole video and saves the result in `outputs/my-job/checks/source.json`; later exports reuse it while the video and WAV are unchanged. Review the resulting video as well. Keep the job directory private.
 
 ## Transcribe a video
 
@@ -158,6 +158,8 @@ uv run python -m clipforge.video_export_cli /path/to/video.mp4 outputs/audio.wav
 ```
 
 This local experiment checks the WAV against the video's decoded audio and accepts only supported, continuous, zero-start audio and video timelines. By default, the requested range must fit within both streams. It creates a new H.264/AAC MP4 and refuses to overwrite existing files. Re-encoding and video frame boundaries can shift the visible cut slightly; review the exported video and its audio. Matching audio cannot prove that the transcript belongs to the WAV or that the selected visuals are the intended source.
+
+The source checks read the whole video, so their time depends on the length of the source, not the clip. On a one-hour 1080p test video on an Apple M3 they took about 55 seconds; encoding and checking a 30-second clip took about 3 more. To run them once per source instead of once per clip, add `--source-check FILE`. The first export saves the result of the checks in that file, and later exports of the same video and WAV reuse it, which took 4 to 5 seconds in the same test. The result is reused only while the video, the WAV (both compared by SHA-256) and the FFmpeg version are unchanged; otherwise every check runs again and the file is replaced. Delete the file to force a full check. Only this one-hour video and a one-minute one were measured; times vary with resolution, codec and hardware.
 
 If the audio continues briefly after the picture ends, the default is to reject the export. To keep an audio tail of up to 250 ms, add `--allow-video-tail-hold`. This repeats the final video frame and reports the hold; the visible result is rounded to whole frames. Check that the held image and audio ending look and sound natural.
 

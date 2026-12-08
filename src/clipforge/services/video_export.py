@@ -3,10 +3,14 @@
 The WAV is checked against a fresh decode of the supplied video audio. The
 caller must still use the transcript derived from that WAV and choose the
 intended visual source; matching audio cannot prove transcript or video origin.
+
+The source checks read the whole video, so their result can be saved and reused
+for later clips while the video, the WAV and FFmpeg stay the same.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -16,6 +20,7 @@ import wave
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from typing import Literal
 
 from clipforge.services.ingestion import IngestionError, _run_tool, probe_video
 
@@ -34,11 +39,25 @@ class ExportMetadata:
     video_tail_ms: float
     held_video_frames: int
     video_frame_duration_ms: float
+    source_check: Literal["reused", "saved"] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceCheck:
+    """What the checks established about one video and its reference WAV."""
+
+    frame_rate: Fraction
+    video_end: Fraction
+    audio_end: Fraction
+    wav_end: Fraction
 
 
 _TIMING_TOLERANCE_SECONDS = 0.002
 _ZERO_TOLERANCE_SECONDS = 0.0001
 _MAX_VIDEO_TAIL_SECONDS = Fraction(1, 4)
+# Raise this when a source check changes, so results saved by older code are not reused.
+_SOURCE_CHECK_VERSION = 1
+_SOURCE_CHECK_FIELDS = ("frame_rate", "video_end", "audio_end", "wav_end")
 
 
 def _integer(value: object) -> bool:
@@ -118,6 +137,10 @@ def _continuous_end(video: Path, selector: str, rate: Fraction | int) -> Fractio
                 "error",
                 "-protocol_whitelist",
                 "file,pipe",
+                # FFprobe decodes on one thread unless told otherwise. Zero lets the decoder
+                # use every core; the frames and their timestamps are the same.
+                "-threads",
+                "0",
                 "-select_streams",
                 selector,
                 "-show_frames",
@@ -223,6 +246,77 @@ def _verify_wav(video: Path, audio: Path) -> Fraction:
         raise VideoExportError("Could not verify reference WAV audio") from exc
 
 
+def _check_source(video: Path, audio: Path) -> _SourceCheck:
+    """Run every source check; each of the three passes reads the whole source."""
+    frame_rate, audio_rate = _streams(video)
+    video_end = _continuous_end(video, "v:0", frame_rate)
+    audio_end = _continuous_end(video, "a:0", audio_rate)
+    return _SourceCheck(frame_rate, video_end, audio_end, _verify_wav(video, audio))
+
+
+def _source_identity(video: Path, audio: Path) -> dict[str, object] | None:
+    """Name the exact files and FFmpeg build a saved check applies to; None if unreadable."""
+    try:
+        digests = []
+        for path in (video, audio):
+            with path.open("rb") as file:
+                digests.append(hashlib.file_digest(file, "sha256").hexdigest())
+        version = subprocess.run(
+            ["ffmpeg", "-version"], capture_output=True, text=True, timeout=30, check=False
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return None
+    if version.returncode or not version.stdout.strip():
+        return None
+    return {
+        "check_version": _SOURCE_CHECK_VERSION,
+        "ffmpeg": version.stdout.splitlines()[0],
+        "video_sha256": digests[0],
+        "audio_sha256": digests[1],
+    }
+
+
+def _saved_source_check(path: Path, identity: dict[str, object]) -> _SourceCheck | None:
+    """Return a saved result only if it was made for exactly these inputs."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data["inputs"] != identity:
+            return None
+        values = [data["result"][name] for name in _SOURCE_CHECK_FIELDS]
+        if not all(isinstance(value, str) for value in values):
+            return None
+        check = _SourceCheck(*(Fraction(value) for value in values))
+    except OSError, UnicodeError, ValueError, TypeError, KeyError, ZeroDivisionError:
+        return None
+    if (
+        not 1 <= check.frame_rate <= 240
+        or min(check.video_end, check.audio_end, check.wav_end) <= 0
+    ):
+        return None
+    return check
+
+
+def _save_source_check(path: Path, identity: dict[str, object], check: _SourceCheck) -> None:
+    """Replace the saved result with a private file, or leave the old one untouched."""
+    temporary: Path | None = None
+    try:
+        descriptor, name = tempfile.mkstemp(
+            prefix=".clipforge-check-", suffix=".tmp", dir=path.parent
+        )
+        temporary = Path(name)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            result = {field: str(getattr(check, field)) for field in _SOURCE_CHECK_FIELDS}
+            json.dump({"inputs": identity, "result": result}, file, indent=2)
+            file.write("\n")
+        os.replace(temporary, path)
+        temporary = None
+    except OSError as exc:
+        raise VideoExportError("Could not save the source check") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def _verify_exported_coverage(path: Path, duration_ms: int, frame_rate: Fraction) -> None:
     """Reject output whose audio or video does not cover the requested interval.
 
@@ -316,6 +410,7 @@ def export_video_clip(
     end_ms: int,
     *,
     allow_video_tail_hold: bool = False,
+    source_check: Path | None = None,
 ) -> ExportMetadata:
     """Export one audio-relative range after checking supported source timing.
 
@@ -324,6 +419,11 @@ def export_video_clip(
     The output is a new private file; source and reference are not modified.
     With explicit opt-in, at most 250 ms of audio beyond the video may be
     covered by repeating its final frame. Audio is never stretched or invented.
+
+    The source checks read the whole video. With ``source_check``, their result
+    is saved to that file and reused by later exports, but only while the
+    video, the WAV and the FFmpeg version are unchanged; otherwise every check
+    runs again and the file is replaced.
     """
     video, audio, output = Path(video), Path(audio), Path(output)
     if not isinstance(allow_video_tail_hold, bool):
@@ -335,10 +435,24 @@ def export_video_clip(
     if output.exists() or output.is_symlink():
         raise VideoExportError("Output already exists")
 
-    frame_rate, audio_rate = _streams(video)
-    video_end = _continuous_end(video, "v:0", frame_rate)
-    audio_end = _continuous_end(video, "a:0", audio_rate)
-    wav_end = _verify_wav(video, audio)
+    used_saved_check: Literal["reused", "saved"] | None = None
+    if source_check is None:
+        check = _check_source(video, audio)
+    else:
+        source_check = Path(source_check)
+        if source_check.is_dir() or not source_check.parent.is_dir():
+            raise VideoExportError("Source check must be a file in an existing directory")
+        identity = _source_identity(video, audio)
+        saved = _saved_source_check(source_check, identity) if identity else None
+        # Unreadable inputs have no identity; the checks then report the usual error.
+        check = saved or _check_source(video, audio)
+        if saved:
+            used_saved_check = "reused"
+        elif identity:
+            _save_source_check(source_check, identity, check)
+            used_saved_check = "saved"
+    frame_rate, video_end = check.frame_rate, check.video_end
+    audio_end, wav_end = check.audio_end, check.wav_end
     requested_start = Fraction(start_ms, 1000)
     requested_end = Fraction(end_ms, 1000)
     frame_duration = 1 / frame_rate
@@ -425,4 +539,5 @@ def export_video_clip(
         video_tail_ms=float(tail * 1000),
         held_video_frames=held_frames,
         video_frame_duration_ms=float(frame_duration * 1000),
+        source_check=used_saved_check,
     )

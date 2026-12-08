@@ -117,8 +117,12 @@ def test_export_requires_explicit_range_and_forwards_tail_option(
         "clip.mp4",
         "100",
         "200",
+        "--source-check",
+        str(job / "checks" / "source.json"),
         "--allow-video-tail-hold",
     )
+    assert (job / "checks").stat().st_mode & 0o777 == 0o700
+    assert list((job / "checks").iterdir()) == []
 
 
 def test_resume_does_not_retranscribe(tmp_path: Path, monkeypatch) -> None:
@@ -657,3 +661,44 @@ def test_ranking_steps_run_the_real_commands_and_leave_the_candidate_merge_worki
         assert len(merged["batches"]) == first["total_batches"]
 
     assert workflow("merge", str(job), str(job / "after-ranking.json")) == 0
+
+
+def test_export_needs_a_real_checks_folder_for_its_saved_source_check(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    job = tmp_path / "job"
+    job.mkdir()
+    run = Mock()
+    monkeypatch.setattr(workflow_cli, "_run", run)
+    _args(monkeypatch, "export", "source.mp4", str(job), "clip.mp4", "100", "200")
+    (job / "checks").write_text("not a folder")
+    assert workflow_cli.main() == 1
+    assert (job / "checks").read_text() == "not a folder"
+    (job / "checks").unlink()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (job / "checks").symlink_to(elsewhere, target_is_directory=True)
+    assert workflow_cli.main() == 1
+    run.assert_not_called()
+    assert capsys.readouterr().err.count(f"Error: {job / 'checks'} must be a directory") == 2
+
+
+def test_saved_source_check_is_not_read_by_the_candidate_merge(tmp_path: Path, monkeypatch) -> None:
+    job = tmp_path / "job"
+    job.mkdir()
+    for name in ("transcript.json", "candidates.json"):
+        (job / name).touch()
+
+    def step(module: str, *arguments: str) -> int:
+        if module == "clipforge.video_export_cli":
+            Path(arguments[arguments.index("--source-check") + 1]).write_text("{}")
+        return 0
+
+    run = Mock(side_effect=step)
+    monkeypatch.setattr(workflow_cli, "_run", run)
+    _args(monkeypatch, "export", "source.mp4", str(job), "clip.mp4", "100", "200")
+    assert workflow_cli.main() == 0
+    assert (job / "checks" / "source.json").is_file()
+    _args(monkeypatch, "merge", str(job), str(tmp_path / "merged.json"))
+    assert workflow_cli.main() == 0
+    assert run.call_args.args[3:] == (str(job / "candidates.json"),)

@@ -85,3 +85,44 @@ def test_cli_tail_hold_is_explicit_and_reported(
     assert video_export_cli.main() == 0
     assert options == [True]
     assert "Held the final video frame" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "state,message",
+    [("saved", "ran in full and were saved to"), ("reused", "were reused from"), (None, None)],
+)
+def test_cli_forwards_the_source_check_file_and_says_how_it_was_used(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    state: str | None,
+    message: str | None,
+) -> None:
+    saved = tmp_path / "source-check.json"
+    options: list[object] = []
+
+    def export(*args: object, **kwargs: object) -> SimpleNamespace:
+        options.append(kwargs["source_check"])
+        return SimpleNamespace(duration_ms=1000, held_video_frames=0, source_check=state)
+
+    monkeypatch.setattr(video_export_cli, "export_video_clip", export)
+    arguments = [
+        "video_export",
+        str(tmp_path / "v.mp4"),
+        str(tmp_path / "a.wav"),
+        str(tmp_path / "out.mp4"),
+        "0",
+        "1000",
+    ]
+    monkeypatch.setattr(sys, "argv", [*arguments, "--source-check", str(saved)])
+    assert video_export_cli.main() == 0
+    output = capsys.readouterr().out
+    if message is None:
+        assert "Source checks" not in output
+    else:
+        assert f"Source checks {message} {saved}." in output
+
+    monkeypatch.setattr(sys, "argv", arguments)
+    assert video_export_cli.main() == 0
+    assert options == [saved, None]
+    assert "Source checks" not in capsys.readouterr().out

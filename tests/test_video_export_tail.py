@@ -295,3 +295,29 @@ def test_failed_hold_encoder_cleans_up_staged_output(
     with pytest.raises(VideoExportError):
         export_video_clip(source, audio, folder / "result.mp4", 0, 2200, allow_video_tail_hold=True)
     assert not list(folder.iterdir())
+
+
+def test_hold_is_the_same_from_a_saved_source_check(
+    tail_media: tuple[Path, Path], tmp_path: Path
+) -> None:
+    source, audio = tail_media
+    saved = tmp_path / "source-check.json"
+    results = [
+        export_video_clip(
+            source,
+            audio,
+            tmp_path / f"held-{index}.mp4",
+            0,
+            2200,
+            allow_video_tail_hold=True,
+            source_check=saved,
+        )
+        for index in range(2)
+    ]
+    assert [result.source_check for result in results] == ["saved", "reused"]
+    assert results[0].held_video_frames == results[1].held_video_frames >= 5
+    assert results[0].video_tail_ms == results[1].video_tail_ms == pytest.approx(200, abs=1)
+    assert pixel(tmp_path / "held-1.mp4", 2.12) == pixel(tmp_path / "held-0.mp4", 2.12)
+    with pytest.raises(VideoExportError):
+        export_video_clip(source, audio, tmp_path / "rejected.mp4", 0, 2200, source_check=saved)
+    assert not (tmp_path / "rejected.mp4").exists()
