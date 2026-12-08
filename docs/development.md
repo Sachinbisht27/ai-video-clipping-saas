@@ -33,7 +33,7 @@ mkdir -p outputs
 uv run python -m clipforge.workflow_cli prepare /path/to/video.mp4 outputs/my-job --language multi --diarizer v2
 ```
 
-`outputs/my-job` must not already exist. The command creates a private directory with the extracted WAV, transcript and `candidates.json`. It processes one Groq window by default; use `--max-windows N` for more, or `--all-windows` for the whole recording.
+`outputs/my-job` must not already exist. The command creates a private directory with the extracted WAV, transcript and `candidates.json`. Without `--language` and `--diarizer` it transcribes in English with speaker model `v2`. It processes one Groq window by default; use `--max-windows N` for more, or `--all-windows` for the whole recording.
 
 A rate-limited window is retried up to five times after a wait; set `--rate-limit-retries N` to change this. If the provider asks for a wait of more than two minutes, which usually means a daily quota, the run stops instead.
 
@@ -63,9 +63,9 @@ Each run saves a new file in `outputs/my-job/rankings/`, apart from the candidat
 uv run python -m clipforge.workflow_cli merge-rankings outputs/my-job outputs/my-job/rankings/merged.json --candidates outputs/my-job/merged.json
 ```
 
-This runs locally and names the batches still to rank. It merges every run saved for the job; to merge only some, list them after the output. Save the merged file in `rankings/` or outside the job directory, because the candidate merge reads every JSON file directly in the job directory. Scores from different batches are not comparable, so the merged file is not a leaderboard.
+This runs locally and names the batches still to rank and those with missing assessments. Rank such a batch again with `--start-batch N --max-batches 1`, then merge again; for each batch the merge keeps the most complete answer. It merges every run saved for the job; to merge only some, list them after the output. Save the merged file in `rankings/` or outside the job directory, because the candidate merge reads every JSON file directly in the job directory. Scores from different batches are not comparable, so the merged file is not a leaderboard.
 
-As a guide to quota, one run on Groq's free plan in December 2026 used the transcript of a 43-minute recording. Suggestions for its 14 windows took about 6 minutes and 54,000 tokens. Ranking the 33 candidates in nine batches took about 3 minutes and 28,000 tokens. The plan then allowed 8,000 tokens a minute and 200,000 a day for `openai/gpt-oss-120b`, the model these steps use. Both steps waited at the per-minute limit and finished without a restart. Usage varies with the transcript and limits change, so check [Groq's rate limits](https://console.groq.com/docs/rate-limits) for your account.
+As a guide to time and quota, two recordings of 43 and 44 minutes were processed on Groq's free plan in December 2026. Suggestions took about 6 and 8 minutes and used 54,000 and 74,000 tokens. Ranking their 33 and 47 candidates took about 3 and 4.5 minutes and used 28,000 and 42,000 tokens. The plan then allowed 8,000 tokens a minute and 200,000 a day for `openai/gpt-oss-120b`, the model these steps use, so the two recordings used about 40% and 60% of a day's allowance. Both steps waited at the per-minute limit and were never stopped by it. For the 44-minute 1080p video, extraction took 3 seconds and transcription, one Deepgram request, about 12. Usage varies with the transcript and limits change, so check [Groq's rate limits](https://console.groq.com/docs/rate-limits) for your account. Deepgram bills by the minute of audio; see [its pricing](https://deepgram.com/pricing).
 
 Other failures also leave completed files in place; use a new job directory for a fresh run.
 
@@ -135,6 +135,12 @@ uv run python -m clipforge.semantic_candidates_cli outputs/transcript.json outpu
 
 The output reports each attempted section, rejected proposals, token usage where available, and the next section to process. A run that leaves sections unprocessed exits with status 2. Resume with `--start-window` and a new output filename. A rate-limited section is retried after a wait (`--rate-limit-retries`, default 5). Exact duplicate word ranges are removed within each run and alternate boundaries are preserved; [merge](#try-the-local-clipping-workflow) combines separate runs. Word limits or provider quotas can shorten sections or leave them unprocessed; overlap does not guarantee that every long thought fits in a section. Groq's windowed mode proposes boundaries at transcript segment edges, which may need refinement.
 
+To combine windowed files outside a workflow job, name the transcript, a new output file and the files to merge:
+
+```sh
+uv run python -m clipforge.merge_candidates_cli outputs/transcript.json outputs/ai-merged.json outputs/first-section.json outputs/next-section.json
+```
+
 The per-request transcript data limit is 128,000 bytes for OpenAI and 32,000 bytes for Groq; a request below these limits may still exceed provider quotas.
 
 Requests may incur charges, including on failure, depending on the selected provider and account. OpenAI requests set `store=false`; see [OpenAI data controls](https://developers.openai.com/api/docs/guides/your-data). Groq provides separate [data controls](https://console.groq.com/docs/your-data); zero data retention must be configured there, not in this application.
@@ -159,7 +165,7 @@ For a clip you've reviewed, supply the original MP4, the matching extraction WAV
 uv run python -m clipforge.video_export_cli /path/to/video.mp4 outputs/audio.wav outputs/clip.mp4 10000 45000
 ```
 
-This local experiment checks the WAV against the video's decoded audio and accepts only supported, continuous, zero-start audio and video timelines. By default, the requested range must fit within both streams. It creates a new H.264/AAC MP4 and refuses to overwrite existing files. Re-encoding and video frame boundaries can shift the visible cut slightly; review the exported video and its audio. Matching audio cannot prove that the transcript belongs to the WAV or that the selected visuals are the intended source.
+This local experiment checks the WAV against the video's decoded audio and accepts only supported, continuous, zero-start audio and video timelines. By default, the requested range must fit within both streams. It creates a new H.264/AAC MP4 and refuses to overwrite existing files. Re-encoding and video frame boundaries can shift the visible cut slightly; review the exported video and its audio. If the source declares a crop, FFmpeg may apply it, so the clip can be smaller than the coded frame size: with FFmpeg 8.1, one 1920×1080 file gave 1888×1062 clips. Matching audio cannot prove that the transcript belongs to the WAV or that the selected visuals are the intended source.
 
 The source checks read the whole video, so their time depends on the length of the source, not the clip. On a one-hour 1080p test video on an Apple M3 they took about 55 seconds; encoding and checking a 30-second clip took about 3 more. To run them once per source instead of once per clip, add `--source-check FILE`. The first export saves the result of the checks in that file, and later exports of the same video and WAV reuse it, which took 4 to 5 seconds in the same test. The result is reused only while the video, the WAV (both compared by SHA-256) and the FFmpeg version are unchanged; otherwise every check runs again and the file is replaced. Delete the file to force a full check. Only this one-hour video and a one-minute one were measured; times vary with resolution, codec and hardware.
 
@@ -212,9 +218,12 @@ The command reports the original and preview end times and whether the source en
 | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | Local PostgreSQL credentials used by Docker Compose. |
 | `DEEPGRAM_API_KEY` | Required for transcription, but not for starting the API. |
 | `DEEPGRAM_REGION` | `global` (default) or `india`. The client does not silently fall back to another region. |
-| `OPENAI_API_KEY`, `GROQ_API_KEY` | Use the key for your selected experimental boundary provider. |
+| `GROQ_API_KEY` | Required for clip suggestions in the local workflow and for ranking. |
+| `OPENAI_API_KEY` | Only for the OpenAI option of the boundary experiment. |
 
-PostgreSQL uses the configured credentials when it first initializes its volume. Changing `.env` afterward does not update an existing database.
+The commands read the keys from `.env` in the folder you run them from, or from the environment.
+
+PostgreSQL uses the configured credentials when it first initializes its volume. Changing `.env` afterward does not update an existing database. The application does not use the database yet.
 
 Every transcription request sets `mip_opt_out=true` to opt out of Deepgram's model-improvement program. This applies to new requests, not earlier submissions. Deepgram may retain usage metadata; its settings do not automatically govern this application's storage or other providers.
 

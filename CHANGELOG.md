@@ -28,7 +28,8 @@ This project is experimental and is not yet a complete video-clipping service.
 ### Known limitations
 
 - The homepage example uses sample content. Sign-in and a connected creator dashboard are not implemented.
-- Suggestions are unranked unless the experimental ranking step is run, and its scores are not comparable across batches. Suggestions may be empty or incomplete. Creators must review context, speaker labels and boundaries before exporting.
+- The API has no upload or clipping endpoints; the clipping steps are local commands. The application does not use PostgreSQL yet.
+- Suggestions are unranked unless the experimental ranking step is run. Its scores are not comparable across batches, and it can leave candidates unassessed. Suggestions may be empty or incomplete. Creators must review context, speaker labels and boundaries before exporting.
 - Long recordings may need more than one run when a provider quota runs out. Merging removes only identical ranges; similar suggestions remain separate.
-- One long video was processed across multiple runs; its suggestions have not all been reviewed. Laughter, overlapping speech and natural endings need further listening validation.
-- Video export supports only certain audio and video timelines; check the exported clip and sound.
+- Two long recordings were processed, one of them from video to exported clips. Their suggestions have not all been reviewed, and the exported clips have not been watched. Laughter, overlapping speech and natural endings need further listening validation.
+- Video export supports only certain audio and video timelines, and follows a crop declared in the source; check the exported clip and sound.
