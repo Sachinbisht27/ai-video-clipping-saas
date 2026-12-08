@@ -16,6 +16,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "httpx2>=2.0,<3",
     "mypy>=1.13,<3",
     "pytest>=8.3,<10",
     "ruff>=0.8,<1",

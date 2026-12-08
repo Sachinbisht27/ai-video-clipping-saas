@@ -22,6 +22,7 @@ This project is experimental and is not yet a complete video-clipping service.
 - Browser tests run on Node.js 26, set in `.nvmrc` and read by CI.
 - Clip export is faster on long sources. Its timestamp check uses every CPU core, and `--source-check` saves the result of the whole-source checks for later clips from the same video and WAV. The workflow's `export` step does this in the job's `checks/` folder.
 - CI builds the Docker image and checks that the API starts. It uses the uv version set in the `Dockerfile`.
+- The API tests use `httpx2`, which Starlette's test client now expects instead of `httpx`. The provider clients still use `httpx`.
 
 ### Known limitations
 
