@@ -127,6 +127,11 @@ def test_unsafe_speaker_boundary_rejected_while_valid_proposal_retained() -> Non
 @pytest.mark.parametrize(
     ("status", "reason"),
     [
+        ("Model provider rejected the request (HTTP 401)", "provider rejected the API key"),
+        (
+            "Model provider rejected the request (HTTP 403)",
+            "provider denied access for this API key",
+        ),
         ("Model provider rejected the request (HTTP 413)", "provider rejected request size"),
         ("Model provider rejected the request (HTTP 429)", "provider rate limit reached"),
         ("Transcript is too large for one model request", "window exceeds request size limit"),

@@ -245,9 +245,17 @@ def test_groq_missing_key_does_not_fall_back_to_openai(
     [
         ("Transcript is too large for one model request", "shorter excerpt"),
         ("Model provider rejected the request (HTTP 429)", "account quota"),
+        (
+            "Model provider rejected the request (HTTP 401)",
+            "Error: provider rejected the API key; check GROQ_API_KEY",
+        ),
+        (
+            "Model provider rejected the request (HTTP 403)",
+            "Error: provider denied access for this API key; check GROQ_API_KEY",
+        ),
     ],
 )
-def test_groq_explains_local_size_and_rate_limits(
+def test_groq_explains_local_size_rate_limits_and_a_rejected_key(
     inputs: tuple[Path, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -397,6 +405,73 @@ def test_windowed_cli_reports_partial_and_preserves_output(
     assert result["windowing"]["next_window_index"] == 1
     assert not result["windowing"]["processing_complete"]
     assert result["candidates"]
+
+
+def test_openai_rejected_key_names_the_openai_setting(
+    inputs: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, _, output = inputs
+
+    class FakeOpenAI:
+        def __init__(self, api_key: str, *, model: str) -> None:
+            pass
+
+        def propose(self, words: Any) -> BoundaryResult:
+            raise cli.OpenAIBoundaryError("Model provider rejected the request (HTTP 401)")
+
+    monkeypatch.setattr(cli, "OpenAIBoundaryProposer", FakeOpenAI)
+    assert cli.main() == 1
+    captured = capsys.readouterr()
+    assert "Error: provider rejected the API key; check OPENAI_API_KEY" in captured.err
+    assert "fixture-secret" not in captured.out + captured.err
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "names_key"),
+    [
+        (401, "provider rejected the API key", True),
+        (403, "provider denied access for this API key", True),
+        (500, "provider request or response failed", False),
+    ],
+)
+def test_windowed_run_names_the_key_only_when_the_provider_rejects_it(
+    inputs: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+    reason: str,
+    names_key: bool,
+) -> None:
+    transcript, audio, output = inputs
+    (transcript.parent / ".env").write_text("GROQ_API_KEY=fixture-groq\n")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["semantic", str(transcript), str(audio), str(output), "--provider", "groq", "--windowed"],
+    )
+    calls: list[int] = []
+
+    class FakeGroq:
+        def __init__(self, api_key: str) -> None:
+            pass
+
+        def propose(self, words: Any, **options: Any) -> BoundaryResult:
+            calls.append(1)
+            raise cli.GroqBoundaryError(f"Model provider rejected the request (HTTP {status})")
+
+    monkeypatch.setattr(cli, "GroqBoundaryProposer", FakeGroq)
+    assert cli.main() == 2
+    assert calls == [1]
+    result = json.loads(output.read_text())
+    assert result["windowing"]["windows"][0]["error"] == reason
+    assert result["windowing"]["next_window_index"] == 0
+    captured = capsys.readouterr()
+    assert f"Window 0 failed: {reason}" in captured.err
+    assert ("; check GROQ_API_KEY. Windows remaining" in captured.err) is names_key
+    assert "fixture-groq" not in captured.out + captured.err + output.read_text()
 
 
 def test_windowed_groq_failure_stops_without_openai_fallback(

@@ -9,6 +9,7 @@ from typing import Literal, Protocol
 
 from clipforge.services.groq_boundaries import GroqBoundaryError, GroqRateLimitError
 from clipforge.services.openai_boundaries import BoundaryResult, ModelUsage
+from clipforge.services.provider_errors import KEY_FAILURES
 from clipforge.services.rate_limits import rate_limit_delay
 from clipforge.services.semantic_candidates import (
     SemanticCandidate,
@@ -77,6 +78,7 @@ class StartWindowError(ValueError):
 
 
 _FAILURE_REASONS = {
+    **KEY_FAILURES,
     "Model provider rejected the request (HTTP 429)": "provider rate limit reached",
     "Model provider rejected the request (HTTP 413)": "provider rejected request size",
     "Transcript is too large for one model request": "window exceeds request size limit",

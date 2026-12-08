@@ -22,6 +22,7 @@ from clipforge.services.groq_ranking import (
     GroqRankingRateLimitError,
 )
 from clipforge.services.openai_boundaries import ModelUsage
+from clipforge.services.provider_errors import KEY_FAILURES, key_hint
 from clipforge.services.ranking import (
     RankingAssessment,
     RankingCandidate,
@@ -52,6 +53,7 @@ _PROVIDER_FAILURES = {
     "Model provider rejected the request (HTTP 413)": "provider rejected request size",
     "Candidates are too large for one ranking request": "candidates exceed the request size limit",
     "Model could not return structured rankings": "provider could not return structured rankings",
+    **KEY_FAILURES,
 }
 
 
@@ -331,6 +333,7 @@ def main() -> int:
     if failed_batch is not None:
         failed_index, failed_reason, wait_hint = failed_batch
         message = f"Batch {failed_index} failed: {failed_reason}"
+        message += key_hint(failed_reason, "GROQ_API_KEY")
         if wait_hint is not None:
             message += f" (provider asked to wait {wait_hint:.0f}s)"
         if failed_reason == _RATE_LIMIT_REASON:

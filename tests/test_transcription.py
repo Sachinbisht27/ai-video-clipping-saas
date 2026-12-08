@@ -259,6 +259,47 @@ def test_cli_loads_test_dotenv_and_writes_transcript(
     assert output.stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.parametrize(("status", "names_key"), [(401, True), (403, True), (500, False)])
+def test_cli_names_the_key_setting_only_when_the_provider_rejects_the_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+    names_key: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPGRAM_REGION", raising=False)
+    (tmp_path / ".env").write_text("DEEPGRAM_API_KEY=fixture-key\n")
+    audio = tmp_path / "sample.wav"
+    with wave.open(str(audio), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 1600)
+    output = tmp_path / "transcript.json"
+    monkeypatch.setattr(sys, "argv", ["transcribe", str(audio), str(output)])
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, text="fixture-key private transcript")
+
+    real = transcribe_cli.DeepgramTranscriber
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(
+            transcribe_cli,
+            "DeepgramTranscriber",
+            lambda key, **options: real(key, client=client, **options),
+        )
+        assert transcribe_cli.main() == 1
+    captured = capsys.readouterr()
+    message = f"Error: Transcription provider rejected the request (HTTP {status})"
+    assert message in captured.err
+    assert ("; check DEEPGRAM_API_KEY" in captured.err) is names_key
+    assert "fixture-key" not in captured.out + captured.err
+    assert "private transcript" not in captured.out + captured.err
+    assert not output.exists()
+
+
 def test_cli_does_not_overwrite_or_call_provider_for_existing_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

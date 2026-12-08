@@ -53,7 +53,10 @@ def main() -> int:
             diarizer=args.diarizer,
         ).transcribe(args.audio)
     except TranscriptionError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        # The provider's 401 and 403 are about the key; say which setting holds it.
+        rejected_key = str(exc).endswith(("(HTTP 401)", "(HTTP 403)"))
+        hint = "; check DEEPGRAM_API_KEY" if rejected_key else ""
+        print(f"Error: {exc}{hint}", file=sys.stderr)
         return 1
     except ValidationError, SettingsError, OSError, UnicodeError:
         print("Error: could not load transcription settings", file=sys.stderr)
