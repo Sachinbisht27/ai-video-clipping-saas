@@ -159,6 +159,14 @@ The default is one batch of up to four candidates. Use `--start-batch` and a new
 
 Scores from separate batches are not calibrated against each other. Each batch has its own short and long order; when multiple batches are processed, the combined results stay in input order and must not be treated as a global leaderboard. Review the proposed clips and their cited source words before use. The `boundary_variants` groups highlight similar time ranges for review; they do not select a better version, change scores, or remove candidates. When both clips are at most 20 seconds, each must overlap the group’s first clip by at least 80% of their combined span, with starts and ends within three seconds. Other pairs require 95% overlap and a five-second limit.
 
+A run started with `--start-batch` covers only its own batches, so its file reports the rest as missing and the run exits with 2. To combine the files from separate runs into one new file:
+
+```sh
+uv run python -m clipforge.merge_rankings_cli outputs/transcript.json outputs/ai-candidates.json outputs/ranking-merged.json outputs/ranking.json outputs/ranking-2.json
+```
+
+This runs locally and checks every assessment against the transcript and candidate file again. The ranking files must come from that candidate file and use the same batch size. If more than one file ranked a batch, the most complete report is kept, or the first one listed when they are equally complete; assessments from two requests for the same batch are never mixed. Scores stay uncalibrated across batches, as above. The command exits with 2 while batches are unranked or assessments are missing; it names them, and `remaining_batches` in the JSON lists the batches still to rank. A merged file can be merged again with later runs.
+
 ## Inspect clip endings
 
 For an experimental local review of an existing clip's ending, provide its start and end in milliseconds relative to the source WAV:
