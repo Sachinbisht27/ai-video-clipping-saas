@@ -1,5 +1,5 @@
 # Dependabot version updates. Each ecosystem's updates arrive together in one
-# pull request a week. Options:
+# pull request a week, assigned to the repository owner. Options:
 # https://docs.github.com/code-security/dependabot/working-with-dependabot/dependabot-options-reference
 
 version: 2
@@ -8,6 +8,7 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    assignees: ["Sachinbisht27"]
     groups:
       python:
         patterns: ["*"]
@@ -15,6 +16,7 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    assignees: ["Sachinbisht27"]
     groups:
       npm:
         patterns: ["*"]
@@ -22,6 +24,7 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    assignees: ["Sachinbisht27"]
     groups:
       actions:
         patterns: ["*"]
@@ -29,6 +32,7 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    assignees: ["Sachinbisht27"]
     groups:
       docker:
         patterns: ["*"]
